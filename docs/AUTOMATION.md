@@ -68,9 +68,9 @@ To narrow it, replace the login with a fine-grained token limited to this reposi
 
 | Goal | Action |
 |---|---|
-| Pause everything | `AUTOPILOT_ENABLED=false` in `/etc/sentinel-autopilot.env` |
+| Pause everything | `AUTOPILOT_ENABLED=false` in `/etc/sentinel-autopilot.env` (also disarms queued auto-merges) |
 | Stop deploying, keep merging | `AUTODEPLOY_ENABLED=false` |
-| Stop merging, keep deploying | `AUTOMERGE_ENABLED=false` |
+| Stop merging, keep deploying | `AUTOMERGE_ENABLED=false` (disarms queued auto-merges on the next cycle) |
 | Hold one PR | label it `hold` |
 | Remove entirely | `systemctl disable --now sentinel-autopilot.timer` |
 | Restore human review | re-add a required review on `main` (the drift issue will fire; disable the autopilot too) |

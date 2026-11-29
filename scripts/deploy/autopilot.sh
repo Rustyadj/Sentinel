@@ -44,7 +44,25 @@ STATUS_CONTEXT="sentinel/production-deploy"
 
 log() { printf '[autopilot] %s\n' "$*"; }
 
-[ "$AUTOPILOT_ENABLED" = true ] || { log "disabled (AUTOPILOT_ENABLED=$AUTOPILOT_ENABLED)"; exit 0; }
+# Pausing must stop merges that are already queued, not only new ones: native auto-merge stays armed on GitHub
+# after the switch flips, so every armed PR into an allowed base is disarmed while merging is off.
+disarm_all() {
+  local base num
+  for base in $AUTOMERGE_BASES; do
+    gh pr list -R "$REPO" --state open --base "$base" --limit 100 --json number,autoMergeRequest \
+      --jq '.[] | select(.autoMergeRequest != null) | .number' |
+    while read -r num; do
+      if gh pr merge "$num" -R "$REPO" --disable-auto >/dev/null 2>&1; then log "#$num: auto-merge disabled (merging is paused)"
+      else log "#$num: could not disable auto-merge"; fi
+    done
+  done
+}
+
+if [ "$AUTOPILOT_ENABLED" != true ]; then
+  log "disabled (AUTOPILOT_ENABLED=$AUTOPILOT_ENABLED)"
+  disarm_all
+  exit 0
+fi
 
 mkdir -p "$STATE_DIR/failed" "$STATE_DIR/logs" "$STATE_DIR/notified" "$STATE_DIR/updated" "$(dirname "$LOCK")"
 exec 9>"$LOCK"
@@ -188,7 +206,7 @@ If this was intentional (revoking autonomy), also set \`AUTOPILOT_ENABLED=false\
 }
 
 # `if` rather than `&&`: a function called from an && list runs with set -e switched off.
-if [ "$AUTOMERGE_ENABLED" = true ]; then merge_cycle; fi
+if [ "$AUTOMERGE_ENABLED" = true ]; then merge_cycle; else disarm_all; fi
 drift_cycle
 if [ "$AUTODEPLOY_ENABLED" = true ]; then deploy_cycle; fi
 exit 0
