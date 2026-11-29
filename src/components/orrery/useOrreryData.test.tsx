@@ -85,6 +85,27 @@ describe("graph reconciliation", () => {
     await tick(GRAPH_REFRESH_MS);
     expect(result.current.model?.ids).not.toContain("agent-node");
   });
+  it("rechecks cached focus nodes beyond the first batch on subsequent refreshes", async () => {
+    world.graph = { nodes: [node("a")], edges: [], partial: true };
+    const focusAgents = Array.from({ length: 21 }, (_, index) => {
+      const id = `agent-${index}`;
+      world.focus.set(id, { status: 200, body: { nodes: [node(id, id, "Agent")], edges: [], partial: false } });
+      return { agentId: id, nodeId: id, state: "working" as const };
+    });
+    world.activity = activity([], { agents: focusAgents });
+    const { result } = renderHook(() => useOrreryData(() => undefined));
+    await flush();
+    await tick(ACTIVITY_POLL_MS * 2); // Focus hydration adds up to eight per poll.
+    const lastId = focusAgents.at(-1)!.nodeId;
+    expect(result.current.model?.ids).toContain(lastId);
+
+    world.focus.delete(lastId);
+    await tick(GRAPH_REFRESH_MS);
+    expect(result.current.model?.ids).toContain(lastId);
+    await tick(GRAPH_REFRESH_MS);
+    expect(result.current.model?.ids).not.toContain(lastId);
+  });
+
 });
 
 describe("overlapping graph reads", () => {
