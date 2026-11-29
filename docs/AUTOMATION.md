@@ -40,8 +40,8 @@ Each cycle:
    an issue. It never reverts the setting: re-adding a gate is a legitimate way to take autonomy back.
 3. **Deploy.** If `origin/main` is not what the app container runs, and the `verify`, `docker`, `smoke`, `browser`
    and `deploy-gate` check runs on that exact commit all succeeded, it runs that commit's own `release.sh deploy`.
-   It posts a `sentinel/production-deploy` commit status (pending → success/failure). A failed commit is not retried;
-   the next commit on `main` is. It waits (and opens one issue) when the host has under `MIN_FREE_GB` free.
+   It posts a `sentinel/production-deploy` commit status (pending → success/failure). A commit whose checks failed is
+   deployed if a re-run of those checks passes; a commit whose deploy failed (and rolled back) is not retried. It waits (and opens one issue) when the host has under `MIN_FREE_GB` free.
 
 ### Eligible pull requests
 
