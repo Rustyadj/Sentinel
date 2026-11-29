@@ -1,5 +1,5 @@
 import { describe, expect, it } from "vitest";
-import { allowedAttempts, decideStep, retryDelayMs } from "./policy";
+import { allowedAttempts, decideStep, retryDelayMs, standingAuthorityScope } from "./policy";
 import { assertValidPlan, businessSetupPlan, normalizeDomain, planObjective } from "./planner";
 import { WORKFORCE_ROLES, roleAllowsTool } from "./roles";
 import type { AutonomyLevel, StepImpact } from "./types";
@@ -33,6 +33,23 @@ describe("autonomy policy", () => {
   it("spend past the budget needs approval even for an otherwise autonomous step", () => {
     expect(decideStep({ ...base, level: 4, impact: "write", estimatedCostCents: 500, spentCents: 900, budgetCents: 1000 }).action).toBe("approve");
     expect(decideStep({ ...base, level: 4, impact: "write", estimatedCostCents: 100, spentCents: 900, budgetCents: 1000 }).action).toBe("execute");
+  });
+
+  it("standing authority never buys past the objective's budget, even for always-gated steps", () => {
+    // The planned 2,000¢ domain registration on a zero-budget objective: decideStep reports always_gated, not budget.
+    const zeroBudget = { ...base, level: 4 as AutonomyLevel, impact: "financial" as StepImpact, estimatedCostCents: 2_000, budgetCents: 0 };
+    expect(decideStep(zeroBudget)).toMatchObject({ action: "approve", code: "always_gated" });
+    expect(standingAuthorityScope(zeroBudget)).toBe("none");
+    expect(standingAuthorityScope({ ...zeroBudget, budgetCents: 2_000 })).toBe("workspace");
+  });
+
+  it("supervised mode accepts only objective-scoped grants, consequential steps included", () => {
+    for (const impact of ["financial", "legal", "destructive", "credential", "write"] as StepImpact[]) {
+      const input = { ...base, level: 2 as AutonomyLevel, impact, budgetCents: 1_000_000 };
+      expect(decideStep(input).action).toBe("approve");
+      expect(standingAuthorityScope(input)).toBe("objective");
+    }
+    expect(standingAuthorityScope({ ...base, level: 3, impact: "financial", budgetCents: 1_000_000 })).toBe("workspace");
   });
 
   it("a failed attempt does not end a step: every executing level recovers within the step limit and recovery budget", () => {

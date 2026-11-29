@@ -3,7 +3,7 @@ import type { Objective, ObjectiveStep, Prisma } from "@prisma/client";
 import { db } from "@/lib/db";
 import { writeAuditLog } from "@/lib/workspaces/audit";
 import { consumeApproval } from "@/lib/orchestration/approval-binding";
-import { allowedAttempts, decideStep, parseAutonomyLevel, retryDelayMs } from "./policy";
+import { allowedAttempts, decideStep, exceedsBudget, parseAutonomyLevel, retryDelayMs, standingAuthorityScope } from "./policy";
 import { authorizeOperation } from "@/lib/autonomy/authority-store";
 import { operationForStep } from "@/lib/autonomy/authority";
 import { getAutonomySettings } from "@/lib/autonomy/settings-store";
@@ -301,18 +301,26 @@ async function advanceStep(objective: Objective, step: ObjectiveStep, steps: Obj
   if (pre) { await applyResult(objective, step, pre, step.attempts); return "changed"; }
 
   if (!step.approvalClearedAt) {
-    const decision = decideStep({
-      level: parseAutonomyLevel(objective.autonomyLevel) ?? 2, kind: step.kind as StepKind, impact: step.impact as StepImpact,
+    const level = parseAutonomyLevel(objective.autonomyLevel) ?? 2;
+    const policyInput = {
+      level, kind: step.kind as StepKind, impact: step.impact as StepImpact,
       estimatedCostCents: step.estimatedCostCents, spentCents: objective.spentCents, budgetCents: objective.budgetCents,
-    });
+    };
+    const decision = decideStep(policyInput);
     if (decision.action === "advise") {
       await setStep(step, { status: "advised", blockedReason: decision.reason, unblockRequest: "Raise the objective's autonomy level to let Sentinel execute this, or do it manually." }, { type: "step.advised", message: `${step.title}: recommended, not executed (advisory mode)` });
       return "changed";
     }
     if (decision.action === "approve") {
-      const authority = decision.code === "budget" ? null : await clearWithStandingAuthority(objective, step, ctx, decision.code === "supervised");
+      // Scope comes from the objective's level and budget, not from decision.code (see standingAuthorityScope).
+      const scope = standingAuthorityScope(policyInput);
+      const overBudget = exceedsBudget(policyInput);
+      const authority = scope === "none" ? null : await clearWithStandingAuthority(objective, step, ctx, scope === "objective");
       if (authority?.cleared) return { execute: true, polling: false };
-      await requestApproval(objective, step, ctx, authority?.missing ? `${decision.reason}\n\nMissing authority: ${authority.missing}` : decision.reason);
+      const budgetNote = overBudget && decision.code !== "budget"
+        ? `\n\nIt would also exceed the objective's remaining budget (${Math.max(0, objective.budgetCents - objective.spentCents)}¢ left, ${step.estimatedCostCents}¢ estimated); standing authority cannot cover that.`
+        : "";
+      await requestApproval(objective, step, ctx, `${decision.reason}${budgetNote}${authority?.missing ? `\n\nMissing authority: ${authority.missing}` : ""}`);
       return "changed";
     }
   }

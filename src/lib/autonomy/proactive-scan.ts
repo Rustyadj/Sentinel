@@ -2,7 +2,7 @@ import { db } from "@/lib/db";
 import { logger } from "@/lib/logger";
 import { emitCollaborationEvent } from "@/lib/orchestration/event-bus";
 import { evaluateAuthority } from "./authority";
-import { listActiveGrants } from "./authority-store";
+import { authorizeOperation, listActiveGrants } from "./authority-store";
 import { selectProactiveWork, type Opportunity, type ProactiveSelection } from "./proactive";
 import { getAutonomySettings } from "./settings-store";
 
@@ -24,7 +24,9 @@ const HOUR = 3_600_000;
 
 export async function detectOpportunities(workspaceId: string, now = new Date()): Promise<Opportunity[]> {
   const grants = await listActiveGrants(workspaceId, now);
-  const authorized = (agentId: string, operation: "write" | "delegate") => evaluateAuthority({ workspaceId, agentId, operation }, grants, now).authorized;
+  // Evaluated with the same scope runProactiveCycle spends against, so ranking and spending agree.
+  const authorized = (agentId: string, operation: "write" | "delegate", scope: { roomId?: string; objectiveId?: string }) =>
+    evaluateAuthority({ workspaceId, agentId, operation, ...scope }, grants, now).authorized;
 
   const [failedTasks, stalledObjectives, retryExhausted] = await Promise.all([
     // Room tasks that failed or were blocked >1h ago and have had no activity since.
@@ -54,7 +56,7 @@ export async function detectOpportunities(workspaceId: string, now = new Date())
       target: { type: "room", roomId: task.chatRoomId!, taskId: task.id },
       expectedValue: 0.7, strategicRelevance: 0.7, urgency: Math.min(1, ageHours(task.updatedAt) / 24), executionCost: 0.4,
       resourceAvailability: 0.8, confidence: task.status === "FAILED" ? 0.6 : 0.5, dependenciesReady: true,
-      authorized: authorized(LEAD_AGENT, "delegate"),
+      authorized: authorized(LEAD_AGENT, "delegate", { roomId: task.chatRoomId! }),
     });
   }
   for (const objective of stalledObjectives) {
@@ -63,7 +65,7 @@ export async function detectOpportunities(workspaceId: string, now = new Date())
       title: `Re-plan stalled objective "${objective.title}"`, detail: `${objective.status} for ${Math.round(ageHours(objective.updatedAt))}h.`,
       target: { type: "objective", objectiveId: objective.id },
       expectedValue: 0.6, strategicRelevance: 0.8, urgency: Math.min(1, ageHours(objective.updatedAt) / 48), executionCost: 0.2,
-      resourceAvailability: 0.9, confidence: 0.6, dependenciesReady: true, authorized: authorized(LEAD_AGENT, "write"),
+      resourceAvailability: 0.9, confidence: 0.6, dependenciesReady: true, authorized: authorized(LEAD_AGENT, "write", { objectiveId: objective.id }),
     });
   }
   for (const step of retryExhausted) {
@@ -72,7 +74,7 @@ export async function detectOpportunities(workspaceId: string, now = new Date())
       title: `Find an alternative for failed step "${step.title}"`, detail: (step.error ?? "").slice(0, 300),
       target: { type: "objective", objectiveId: step.objectiveId, stepKey: step.key },
       expectedValue: 0.65, strategicRelevance: 0.75, urgency: 0.5, executionCost: 0.3, resourceAvailability: 0.8,
-      confidence: Math.max(0.3, 0.7 - 0.05 * step.attempts), dependenciesReady: true, authorized: authorized(LEAD_AGENT, "write"),
+      confidence: Math.max(0.3, 0.7 - 0.05 * step.attempts), dependenciesReady: true, authorized: authorized(LEAD_AGENT, "write", { objectiveId: step.objectiveId }),
     });
   }
   return ops;
@@ -106,14 +108,26 @@ export async function runProactiveCycle(workspaceId: string, deps: { resumeRoom:
   };
   const selection = selectProactiveWork(await detectOpportunities(workspaceId, now), settings, history, now);
   const started: string[] = [];
+  // detectOpportunities() only *evaluates* authority to rank work. Starting it spends authority: each start is
+  // authorized through the settings-aware store (which refuses when standingDelegation is off and counts the use
+  // against maxUses/period/budget) immediately before it happens. No correlation id: every start is a new use.
+  const spendAuthority = async (op: (typeof selection.execute)[number], operation: "write" | "delegate") => {
+    const scope = op.target.type === "room" ? { roomId: op.target.roomId } : { objectiveId: op.target.objectiveId };
+    const outcome = await authorizeOperation({ workspaceId, agentId: LEAD_AGENT, operation, ...scope }, { type: "proactive_start", id: op.fingerprint }, { now }).catch(() => null);
+    if (!outcome?.authorized) logger.info("autonomy.proactive_not_authorized", { fingerprint: op.fingerprint, operation, missing: outcome?.missing ?? "authority check failed" });
+    return Boolean(outcome?.authorized);
+  };
   for (const op of selection.execute) {
     try {
       if (op.target.type === "room") {
         const room = await db.chatRoom.findUnique({ where: { id: op.target.roomId }, select: { userId: true, paused: true } });
         if (!room?.userId || room.paused) continue;
+        if (!(await spendAuthority(op, "delegate"))) continue;
         await emitCollaborationEvent(op.target.roomId, "proactive.started", { workspaceId, fingerprint: op.fingerprint, kind: op.kind, score: op.score, title: op.title });
         await deps.resumeRoom(op.target.roomId, room.userId, `Proactive follow-up (Sentinel detected this, nobody asked): ${op.title}. ${op.detail} Diagnose why it stopped, choose an alternative approach if the first one failed, and continue. Completed work is preserved.`);
       } else if (op.target.stepKey) {
+        const stillFailed = await db.objectiveStep.count({ where: { objectiveId: op.target.objectiveId, key: op.target.stepKey, status: "failed", objective: { workspaceId } } });
+        if (!stillFailed || !(await spendAuthority(op, "write"))) continue;
         const reset = await db.objectiveStep.updateMany({ where: { objectiveId: op.target.objectiveId, key: op.target.stepKey, status: "failed", objective: { workspaceId } }, data: { status: "pending", attempts: 0, error: null, nextAttemptAt: null } });
         if (!reset.count) continue;
         await db.objectiveEvent.create({ data: { objectiveId: op.target.objectiveId, stepKey: op.target.stepKey, type: "proactive.retry", message: `${op.title}: re-queued once by proactive recovery`, data: { fingerprint: op.fingerprint, score: op.score } } });

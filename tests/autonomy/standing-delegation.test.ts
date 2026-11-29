@@ -7,30 +7,33 @@ import { afterAll, beforeAll, describe, expect, it } from "vitest";
 import { db } from "@/lib/db";
 import { authorizeOperation, createGrant, revokeGrant } from "@/lib/autonomy/authority-store";
 import { updateAutonomySettings } from "@/lib/autonomy/settings-store";
-import { actionClearance, ensureApprovalCleared } from "@/lib/orchestration/lisa-loop";
+import { actionClearance, directiveDisabledBy, ensureApprovalCleared } from "@/lib/orchestration/lisa-loop";
+import { runProactiveCycle } from "@/lib/autonomy/proactive-scan";
+import { DEFAULT_AUTONOMY_SETTINGS } from "@/lib/autonomy/settings";
 import { createRoomTask } from "@/lib/orchestration/task-router";
 import { advanceObjective } from "@/lib/objectives/engine";
 import { createObjective } from "@/lib/objectives/service";
 import type { ToolDeps } from "@/lib/objectives/tools";
 
 const P = `auto-${Date.now().toString(36)}`;
-const ids = { owner: `${P}-owner`, other: `${P}-other`, ws: `${P}-ws`, ws2: `${P}-ws2`, wsBaseline: `${P}-ws3` };
+const ids = { owner: `${P}-owner`, other: `${P}-other`, ws: `${P}-ws`, ws2: `${P}-ws2`, wsBaseline: `${P}-ws3`, wsProactive: `${P}-ws4` };
 
 beforeAll(async () => {
   for (const id of [ids.owner, ids.other]) await db.user.create({ data: { id, email: `${id}@sentinel.test`, name: id } });
   await db.workspace.create({ data: { id: ids.ws, slug: ids.ws, name: "Autonomy", ownerId: ids.owner } });
   await db.workspace.create({ data: { id: ids.ws2, slug: ids.ws2, name: "Other tenant", ownerId: ids.other } });
   await db.workspace.create({ data: { id: ids.wsBaseline, slug: ids.wsBaseline, name: "No grants", ownerId: ids.other } });
+  await db.workspace.create({ data: { id: ids.wsProactive, slug: ids.wsProactive, name: "Proactive", ownerId: ids.owner } });
 });
 
 afterAll(async () => {
-  for (const workspaceId of [ids.ws, ids.ws2, ids.wsBaseline]) {
+  for (const workspaceId of [ids.ws, ids.ws2, ids.wsBaseline, ids.wsProactive]) {
     await db.approvalRequest.deleteMany({ where: { workspaceId } });
     await db.auditLog.deleteMany({ where: { workspaceId } });
     await db.objective.deleteMany({ where: { workspaceId } });
   }
   await db.chatRoom.deleteMany({ where: { userId: { in: [ids.owner, ids.other] } } });
-  await db.workspace.deleteMany({ where: { id: { in: [ids.ws, ids.ws2, ids.wsBaseline] } } });
+  await db.workspace.deleteMany({ where: { id: { in: [ids.ws, ids.ws2, ids.wsBaseline, ids.wsProactive] } } });
   await db.user.deleteMany({ where: { id: { in: [ids.owner, ids.other] } } });
   await db.$disconnect();
 });
@@ -151,5 +154,47 @@ describe("objective engine", () => {
     expect(events.length).toBeGreaterThan(0);
     // Every grant-cleared step is attributable to the grant that cleared it.
     for (const event of events) expect((event.data as Record<string, unknown>).grantId).toBeTruthy();
+  });
+});
+
+describe("operator autonomy switches reach Lisa's execution boundary", () => {
+  it("independent task generation off refuses createTask; autonomous delegation off refuses assign/reassign/start", () => {
+    const on = DEFAULT_AUTONOMY_SETTINGS;
+    for (const tool of ["createTask", "assignTask", "reassignTask", "startTask", "getTaskStatus"]) expect(directiveDisabledBy(tool, on)).toBeNull();
+    const noTasks = { ...on, independentTaskGeneration: false };
+    expect(directiveDisabledBy("createTask", noTasks)).toMatch(/Independent task generation is switched off/);
+    expect(directiveDisabledBy("startTask", noTasks)).toBeNull();
+    const noDelegation = { ...on, autonomousDelegation: false };
+    for (const tool of ["assignTask", "reassignTask", "startTask"]) expect(directiveDisabledBy(tool, noDelegation)).toMatch(/Autonomous delegation is switched off/);
+    expect(directiveDisabledBy("createTask", noDelegation)).toBeNull();
+    expect(directiveDisabledBy("getTaskStatus", noDelegation)).toBeNull();
+  });
+});
+
+describe("proactive recovery spends standing authority", () => {
+  const goal = "Create a new business called Atlas Forge with a domain, email, website and CRM.";
+
+  it("each start consumes a grant use, maxUses holds across starts, and standing delegation off stops it", async () => {
+    const objective = await createObjective(ids.owner, { workspaceId: ids.wsProactive, goal, autonomyLevel: 3, budgetCents: 10_000 });
+    await db.objectiveStep.updateMany({ where: { objectiveId: objective.id, key: { in: ["hosting", "dns_email"] } }, data: { status: "failed", error: "provider error", attempts: 3 } });
+    const grant = await createGrant({ workspaceId: ids.wsProactive, grantedByUserId: ids.owner, operations: ["routine"], agentId: "hermes-lisa", maxUses: 1 });
+    const failedSteps = () => db.objectiveStep.count({ where: { objectiveId: objective.id, status: "failed" } });
+    const resumeRoom = async () => undefined;
+
+    await updateAutonomySettings({ workspaceId: ids.wsProactive, agentId: "hermes-lisa", patch: { standingDelegation: false }, userId: ids.owner });
+    const off = await runProactiveCycle(ids.wsProactive, { resumeRoom });
+    expect(off.selection.execute.length, "the grant still ranks the work as authorized").toBe(2);
+    expect(off.started).toEqual([]);
+    expect(await failedSteps()).toBe(2);
+    expect((await db.authorityGrant.findUniqueOrThrow({ where: { id: grant.id } })).usesCount).toBe(0);
+
+    await updateAutonomySettings({ workspaceId: ids.wsProactive, agentId: "hermes-lisa", patch: { standingDelegation: true }, userId: ids.owner });
+    const on = await runProactiveCycle(ids.wsProactive, { resumeRoom });
+    expect(on.selection.execute.length).toBe(2);
+    expect(on.started, "a one-use grant authorizes exactly one proactive start").toHaveLength(1);
+    expect(await failedSteps()).toBe(1);
+    const uses = await db.authorityGrantUse.findMany({ where: { grantId: grant.id } });
+    expect(uses.map((u) => u.subjectType)).toEqual(["proactive_start"]);
+    expect((await db.authorityGrant.findUniqueOrThrow({ where: { id: grant.id } })).usesCount).toBe(1);
   });
 });

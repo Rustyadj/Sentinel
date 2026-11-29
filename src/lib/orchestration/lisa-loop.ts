@@ -19,7 +19,7 @@ import { currentWorkload, selectWorker } from "./worker-router";
 import { ensureTaskWorktree, mergeTaskBranch } from "./worktree-manager";
 import { authorizeTaskAction, resolveHoldWithGrant } from "@/lib/autonomy/task-authority";
 import { getAutonomySettings } from "@/lib/autonomy/settings-store";
-import { DEFAULT_AUTONOMY_SETTINGS } from "@/lib/autonomy/settings";
+import { DEFAULT_AUTONOMY_SETTINGS, type AutonomySettingsValues } from "@/lib/autonomy/settings";
 
 /** Default orchestration budget when no workspace/agent autonomy setting
  *  applies. The live value is AutonomySettings.maxOrchestrationIterations
@@ -49,6 +49,19 @@ interface LoopContext {
   userId: string;
   lead: string;
   pool: string[];
+  /** Operator autonomy switches for the lead in this workspace; enforced at the directive boundary. */
+  settings: AutonomySettingsValues;
+}
+
+/** The operator switch that refuses a directive, if any. Exported for tests. */
+export function directiveDisabledBy(tool: string, settings: AutonomySettingsValues): string | null {
+  if (tool === "createTask" && !settings.independentTaskGeneration) {
+    return "Independent task generation is switched off in Autonomy settings: you may not create tasks yourself. Work with the existing tasks, or ASK_USER to create one.";
+  }
+  if ((tool === "assignTask" || tool === "reassignTask" || tool === "startTask") && !settings.autonomousDelegation) {
+    return "Autonomous delegation is switched off in Autonomy settings: you may not hand tasks to workers. ASK_USER to assign or start this task.";
+  }
+  return null;
 }
 
 const TOOL_MENU = `Available tools — respond with ONLY a fenced json code block containing an array of {"tool": "...", "args": {...}} objects. You may call several tools in one turn when their effects are independent (e.g. starting two unrelated tasks at once actually runs them in parallel).
@@ -417,6 +430,8 @@ async function runImplementation(ctx: LoopContext, task: Task, runtime: Awaited<
 
 async function executeDirective(ctx: LoopContext, directive: Directive): Promise<Record<string, unknown>> {
   const args = directive.args;
+  const disabled = directiveDisabledBy(directive.tool, ctx.settings);
+  if (disabled) return { error: disabled, disabledBySetting: true };
   switch (directive.tool) {
     case "createTask": {
       const title = typeof args.title === "string" ? args.title.slice(0, 200) : "";
@@ -697,12 +712,12 @@ export interface RunLisaLoopInput {
  * spinning forever.
  */
 export async function runLisaLoop(input: RunLisaLoopInput): Promise<void> {
-  const ctx: LoopContext = { roomId: input.roomId, userId: input.userId, lead: input.lead, pool: input.pool };
   let body = input.seed;
   const workspaceId = await resolveWorkspaceId(input.roomId).catch(() => null);
-  const budget = workspaceId
-    ? (await getAutonomySettings(workspaceId, input.lead).catch(() => null))?.maxOrchestrationIterations ?? DEFAULT_LISA_ITERATIONS
-    : DEFAULT_LISA_ITERATIONS;
+  const stored = workspaceId ? await getAutonomySettings(workspaceId, input.lead).catch(() => null) : null;
+  const settings = stored ?? DEFAULT_AUTONOMY_SETTINGS;
+  const budget = stored?.maxOrchestrationIterations ?? DEFAULT_LISA_ITERATIONS;
+  const ctx: LoopContext = { roomId: input.roomId, userId: input.userId, lead: input.lead, pool: input.pool, settings };
 
   for (let iteration = 0; iteration < budget; iteration += 1) {
     const room = await db.chatRoom.findUnique({ where: { id: input.roomId }, select: { paused: true } });
@@ -762,6 +777,16 @@ export async function runLisaLoop(input: RunLisaLoopInput): Promise<void> {
         return;
       }
       results.push({ tool: "DONE", args: doneDirective.args, result: { accepted: false, reasons: check.reasons } });
+    }
+
+    if (!settings.automaticContinuation) {
+      // One turn per user message: the results are posted, and the room resumes the objective on the next message.
+      await postCollaborationMessage({
+        chatRoomId: ctx.roomId, senderAgentId: ctx.lead, recipientAgentIds: ["user"], type: "MESSAGE",
+        content: `Automatic continuation is off, so I've stopped after this turn. Results:\n${JSON.stringify(results, null, 2).slice(0, 3_500)}\n\nSend a message to continue.`,
+      });
+      await emitCollaborationEvent(ctx.roomId, "agent.finished", { agentId: ctx.lead, awaitingUser: true, reason: "automatic_continuation_off" });
+      return;
     }
 
     body = `Tool results from your last turn:\n${JSON.stringify(results, null, 2)}\n\nContinue: call more tools, DONE once every acceptance criterion actually passes, or ASK_USER if you need human input.`;

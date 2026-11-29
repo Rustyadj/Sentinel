@@ -38,6 +38,25 @@ export interface PolicyInput {
   budgetCents: number;
 }
 
+/** True when the step's estimated cost would take the objective past its own budget. */
+export function exceedsBudget(input: Pick<PolicyInput, "estimatedCostCents" | "spentCents" | "budgetCents">): boolean {
+  return input.estimatedCostCents > 0 && input.spentCents + input.estimatedCostCents > input.budgetCents;
+}
+
+/**
+ * Which standing grants may clear a step that decideStep() sent to approval. Decided from the objective's own
+ * level and budget, never from the single reason decideStep() reported (always_gated is checked before budget and
+ * supervised there, so the reason alone hides both):
+ *   none      — the step would exceed the objective's budget; no grant may buy past it, only a human approval;
+ *   objective — Supervised mode: only a grant scoped to this objective counts, consequential steps included;
+ *   workspace — any applicable grant in the workspace.
+ */
+export function standingAuthorityScope(input: PolicyInput): "none" | "objective" | "workspace" {
+  if (exceedsBudget(input)) return "none";
+  if (input.level === 2) return "objective";
+  return "workspace";
+}
+
 export function decideStep(input: PolicyInput): PolicyDecision {
   const { level, kind, impact } = input;
   if (impact === "read") return { action: "execute" };
@@ -45,7 +64,7 @@ export function decideStep(input: PolicyInput): PolicyDecision {
   if (ALWAYS_GATED_IMPACTS.includes(impact)) {
     return { action: "approve", code: "always_gated", reason: `${impact} actions require explicit human authorization (a standing grant naming "${impact}" counts).` };
   }
-  if (input.estimatedCostCents > 0 && input.spentCents + input.estimatedCostCents > input.budgetCents) {
+  if (exceedsBudget(input)) {
     return { action: "approve", code: "budget", reason: `Estimated cost ${input.estimatedCostCents}¢ would exceed the remaining budget (${Math.max(0, input.budgetCents - input.spentCents)}¢).` };
   }
   if (level === 2) return { action: "approve", code: "supervised", reason: "Supervised mode: each action is approved individually." };
