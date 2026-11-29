@@ -45,6 +45,7 @@ export function ModelPicker({ agents, activeAgentId, onChanged }: {
   const [loading, setLoading] = useState(false);
   const [saving, setSaving] = useState(false);
   const [error, setError] = useState<string | null>(null);
+  const latestLoad = useRef(0);
   const rootRef = useRef<HTMLDivElement>(null);
 
   // Closed, the chip is about the agent the conversation is with, whatever the popover last looked at (it used to keep
@@ -53,15 +54,20 @@ export function ModelPicker({ agents, activeAgentId, onChanged }: {
   const shownModel = (settingsFor === agent?.id ? settings?.config.runtimeModelId : undefined) ?? agent?.model ?? "Model";
 
   const load = useCallback(async (id: string) => {
+    const request = ++latestLoad.current;
     setLoading(true); setError(null); setSettings(null); setSettingsFor(null);
     try {
       const res = await fetch(`/api/agents/${encodeURIComponent(id)}/model`, { cache: "no-store" });
       if (!res.ok) throw new Error(await readError(res));
-      setSettings((await res.json()) as ModelSettings); setSettingsFor(id);
+      const next = (await res.json()) as ModelSettings;
+      if (request !== latestLoad.current) return;
+      setSettings(next); setSettingsFor(id);
     } catch (e) {
-      setError(e instanceof Error ? e.message : "Could not load model settings");
+      if (request === latestLoad.current) {
+        setError(e instanceof Error ? e.message : "Could not load model settings");
+      }
     } finally {
-      setLoading(false);
+      if (request === latestLoad.current) setLoading(false);
     }
   }, []);
 
@@ -75,17 +81,23 @@ export function ModelPicker({ agents, activeAgentId, onChanged }: {
   }, [open]);
 
   const save = async (body: { model?: string; reasoningEffort?: string | null; reset?: boolean }) => {
-    if (!agent) return;
+    if (!agent || settingsFor !== agent.id) return;
+    const request = latestLoad.current;
     setSaving(true); setError(null);
     try {
       const res = await fetch(`/api/agents/${encodeURIComponent(agent.id)}/model`, {
         method: "PUT", headers: { "Content-Type": "application/json" }, body: JSON.stringify(body),
       });
       if (!res.ok) throw new Error(await readError(res));
-      setSettings((await res.json()) as ModelSettings); setSettingsFor(agent.id);
+      const next = (await res.json()) as ModelSettings;
+      if (request === latestLoad.current) {
+        setSettings(next); setSettingsFor(agent.id);
+      }
       onChanged?.();
     } catch (e) {
-      setError(e instanceof Error ? e.message : "Could not save model settings");
+      if (request === latestLoad.current) {
+        setError(e instanceof Error ? e.message : "Could not save model settings");
+      }
     } finally {
       setSaving(false);
     }
@@ -134,7 +146,7 @@ export function ModelPicker({ agents, activeAgentId, onChanged }: {
           ) : null}
           {error ? <p role="alert" className="py-2 text-[12px] text-(--destructive)">{error}</p> : null}
 
-          {settings ? (
+          {settings && settingsFor === agent.id ? (
             <>
               <p className="mb-2 text-[11px] font-medium text-(--text-faint)">Model · {settings.provider}</p>
               <ul className="space-y-0.5" role="radiogroup" aria-label="Model">
