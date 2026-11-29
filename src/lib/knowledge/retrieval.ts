@@ -7,8 +7,11 @@ import type { RetrievalContext } from "./types";
 import { excludeFromRetrieval } from "@/lib/learning/memory-governance";
 import { RANKING_WEIGHTS, rankMemories, type RankedMemory } from "./retrieval-ranking";
 import { classifyTemporalIntent, orderingCue, effectiveEventTime } from "./temporal-intent";
-import { resolveMemoryScopeAccess, type MemoryScopeAccess } from "./memory-scope";
+import { MEMORY_READ_PERMISSION, resolveMemoryScopeAccess, type MemoryScopeAccess } from "./memory-scope";
 import { verificationNeed, verificationNotice } from "./verification";
+import { userHasProjectPermission } from "@/lib/workspaces/authorization";
+import { requireRoomAccess } from "@/lib/orchestration/access";
+import { RuntimeError } from "@/lib/agents/runtime/errors";
 
 const SESSION_MEMORY_TTL_SECONDS = 6 * 60 * 60; // 6 hours
 const SESSION_MEMORY_MAX_TURNS = 20;
@@ -42,10 +45,6 @@ export async function appendSessionMemory(
   await redisSet(key, JSON.stringify(updated), SESSION_MEMORY_TTL_SECONDS);
 }
 
-// roomId is caller-validated (the chat route only ever passes a roomId it has
-// already confirmed belongs to the requesting user), so keying purely by
-// roomId here does not widen access beyond what buildRetrievalFilters enforces
-// for the DB-backed memories below.
 async function retrieveSessionMemory(
   roomId?: string
 ): Promise<Array<{ id: string; content: string; scope: string; tags: string[] }>> {
@@ -201,6 +200,20 @@ export async function retrieveContext(ctx: RetrievalContext): Promise<{
   decisions: Array<{ id: string; title: string; summary: string; status: string }>;
   totalItems: number;
 }> {
+  // Background runs can outlive the caller's access to the project or room.
+  const empty = { memories: [], notes: [], decisions: [], totalItems: 0 };
+  if (ctx.roomId) {
+    try {
+      const room = await requireRoomAccess(ctx.roomId, ctx.userId, "read");
+      if (ctx.projectId && ctx.projectId !== room.projectId) return empty;
+    } catch (error) {
+      if (error instanceof RuntimeError && error.code === "room_not_found") return empty;
+      throw error;
+    }
+  } else if (ctx.projectId && !(await userHasProjectPermission(ctx.userId, ctx.projectId, MEMORY_READ_PERMISSION)).allowed) {
+    return empty;
+  }
+
   const maxItems = Math.min(Math.max(ctx.maxItems ?? 40, 1), 100);
   // Resolved before the query, against the permission system — never inferred
   // from the workspaceId the caller handed us. Knowing a workspace id confers
