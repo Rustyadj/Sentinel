@@ -1,0 +1,14 @@
+[Unit]
+Description=Sentinel autopilot: auto-merge eligible PRs and deploy green main (docs/AUTOMATION.md)
+After=network-online.target docker.service
+Wants=network-online.target
+
+[Service]
+Type=oneshot
+User=root
+Environment=HOME=/root
+EnvironmentFile=-/etc/sentinel-autopilot.env
+ExecStart=/usr/local/lib/sentinel-autopilot/autopilot.sh
+# A release builds four images and runs the browser-free health gates; leave room for it.
+TimeoutStartSec=90min
+Nice=5

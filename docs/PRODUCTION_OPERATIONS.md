@@ -4,7 +4,7 @@
 
 Deploy only an immutable commit that has passed lint, typecheck, unit tests, production build, Prisma migration validation, Playwright smoke tests, and Docker build. The GitHub Actions `deploy-gate` job is the required status check. On a push to `main`, `deploy-production` runs only after that gate succeeds and deploys the exact `${{ github.sha }}` in detached mode.
 
-Configure the protected GitHub `production` environment with `VPS_HOST`, `VPS_USER`, `VPS_SSH_PORT`, `VPS_APP_DIR`, `VPS_SSH_KEY`, and a pinned `VPS_KNOWN_HOSTS` entry. Require a reviewer for that environment when releases need an explicit human gate.
+Configure the protected GitHub `production` environment with `VPS_HOST`, `VPS_USER`, `VPS_SSH_PORT`, `VPS_APP_DIR`, `VPS_SSH_KEY`, and a pinned `VPS_KNOWN_HOSTS` entry. Routine deploys need none of this: the host autopilot deploys green `main` (see AUTOMATION.md).
 
 ## Required environment
 
