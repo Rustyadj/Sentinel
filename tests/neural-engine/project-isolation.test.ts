@@ -1,6 +1,6 @@
 import { afterAll, describe, expect, it } from "vitest";
 import { db } from "@/lib/db";
-import { retrieveContext } from "@/lib/knowledge/retrieval";
+import { appendSessionMemory, retrieveContext } from "@/lib/knowledge/retrieval";
 import { makeProject, makeUser } from "./db-setup";
 
 afterAll(async () => {
@@ -69,4 +69,38 @@ describe("project isolation (existing src/lib/knowledge/retrieval.ts, verified u
     expect(resultForA.decisions.some((d) => d.title === "A decision")).toBe(true);
     expect(resultForA.decisions.some((d) => d.title === "B decision")).toBe(false);
   });
+  it("checks project and session access when retrieving context for a user", async () => {
+    const owner = await makeUser();
+    const reader = await makeUser();
+    const project = await makeProject(owner.id, "Shared context");
+    const room = await db.chatRoom.create({
+      data: { name: "Project room", userId: owner.id, projectId: project.id, agentIds: [] },
+    });
+    await db.obsidianNote.create({
+      data: { title: "Project note", content: "Shared project context", projectId: project.id },
+    });
+    await db.decision.create({
+      data: { title: "Project decision", summary: "An approved decision", status: "approved", createdBy: owner.id, projectId: project.id },
+    });
+    await appendSessionMemory(room.id, [{ role: "assistant", content: "Project room history" }]);
+
+    const projectContext = { userId: reader.id, projectId: project.id };
+    const roomContext = { userId: reader.id, roomId: room.id };
+    const empty = { memories: [], notes: [], decisions: [], totalItems: 0 };
+    expect(await retrieveContext(projectContext)).toEqual(empty);
+    expect(await retrieveContext(roomContext)).toEqual(empty);
+
+    const membership = await db.projectMember.create({
+      data: { userId: reader.id, projectId: project.id, role: "viewer" },
+    });
+    expect(await retrieveContext({ ...projectContext, ...roomContext })).toMatchObject({
+      notes: [expect.objectContaining({ title: "Project note" })],
+      decisions: [expect.objectContaining({ title: "Project decision" })],
+      memories: [expect.objectContaining({ content: "assistant: Project room history" })],
+    });
+
+    await db.projectMember.delete({ where: { id: membership.id } });
+    expect(await retrieveContext({ ...projectContext, ...roomContext })).toEqual(empty);
+  });
+
 });
