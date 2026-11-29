@@ -103,13 +103,15 @@ model Agent {
   reasoningEffort  String?
   systemPrompt     String?
   description      String   @default("")
-  skills           String[]
+  skills           String[] @default([])
   instructionFiles Json     @default("{}")
   promptHistory    Json     @default("[]")
   toolPermissions  String[]
   memoryScope      String   @default("session")
   status           String   @default("online")
   createdAt        DateTime @default(now())
+  // Legacy column retained for migration parity.
+  updatedAt        DateTime @default(now()) @ignore
 
   // --- Peer-worker orchestration (additive) — capability-weighted
   // routing hints (spec's AgentCapabilities), not a fixed role. Empty
@@ -884,12 +886,12 @@ model Task {
   contentProjectId String?
   title            String
   description      String?
-  status           String    @default("backlog")
+  status           String    @default("todo")
   priority         String    @default("medium")
   assignee         String?
   agentId          String?
   dueDate          DateTime?
-  tags             String[]
+  tags             String[] @default([])
   position         Int       @default(0)
   createdAt        DateTime  @default(now())
   updatedAt        DateTime  @updatedAt
@@ -970,7 +972,10 @@ model Document {
   title       String
   content     String   @default("")
   type        String   @default("markdown")
-  tags        String[]
+  tags        String[] @default([])
+  // Legacy columns retained for migration parity.
+  agentId     String?  @ignore
+  history     Json     @default("[]") @ignore
   pinned      Boolean  @default(false)
   version     Int      @default(1)
   createdAt   DateTime @default(now())
@@ -988,8 +993,8 @@ model OrgChart {
   id          String   @id @default(cuid())
   workspaceId String?
   name        String   @default("Main")
-  nodes       Json
-  edges       Json
+  nodes       Json     @default("[]")
+  edges       Json     @default("[]")
   createdAt   DateTime @default(now())
   updatedAt   DateTime @updatedAt
 
@@ -1017,14 +1022,14 @@ model CustomModule {
   moduleId    String   @unique
   label       String
   name        String?
-  description String?
-  icon        String   @default("Package")
+  description String   @default("")
+  icon        String   @default("Puzzle")
   category    String   @default("custom")
   href        String?
   contentType String   @default("markdown")
   content     String   @default("")
   enabled     Boolean  @default(true)
-  order       Int      @default(0)
+  order       Int      @default(200)
   config      Json     @default("{}")
   createdAt   DateTime @default(now())
   updatedAt   DateTime @updatedAt
@@ -2392,6 +2397,65 @@ model OAuthRefreshToken {
   @@map("oauth_refresh_tokens")
 }
 
+// Retain the original MCP gateway tables in the migration model. The current
+// OAuth implementation uses the external client and OAuth token models.
+model LegacyMcpClient {
+  clientId                String           @id
+  clientSecretHash        String?
+  name                    String
+  redirectUris            String[]
+  allowedScopes           String[]
+  tokenEndpointAuthMethod String           @default("none")
+  registeredByUserId      String?
+  disabledAt              DateTime?
+  createdAt               DateTime         @default(now())
+  mcpAuthCodes            LegacyMcpAuthCode[]
+  mcpGrants               LegacyMcpGrant[]
+
+  @@ignore
+  @@map("mcp_clients")
+}
+
+model LegacyMcpAuthCode {
+  id                  String      @id
+  codeHash            String      @unique
+  clientId            String
+  userId              String
+  workspaceId         String?
+  scopes              String[]
+  redirectUri         String
+  codeChallenge       String
+  codeChallengeMethod String      @default("S256")
+  expiresAt           DateTime
+  consumedAt          DateTime?
+  createdAt           DateTime    @default(now())
+  mcpClient           LegacyMcpClient @relation(fields: [clientId], references: [clientId], onDelete: Cascade)
+
+  @@index([expiresAt])
+
+  @@ignore
+  @@map("mcp_auth_codes")
+}
+
+model LegacyMcpGrant {
+  id               String      @id
+  clientId         String
+  userId           String
+  workspaceId      String?
+  scopes           String[]
+  refreshTokenHash String      @unique
+  revokedAt        DateTime?
+  lastUsedAt       DateTime?
+  expiresAt        DateTime
+  createdAt        DateTime    @default(now())
+  mcpClient        LegacyMcpClient @relation(fields: [clientId], references: [clientId], onDelete: Cascade)
+
+  @@index([userId])
+
+  @@ignore
+  @@map("mcp_grants")
+}
+
 model OAuthAccessToken {
   id               String    @id @default(cuid())
   tokenHash        String    @unique
@@ -2409,7 +2473,7 @@ model OAuthAccessToken {
 
   @@index([externalClientId, expiresAt])
   @@index([userId, expiresAt])
-  @@index([resource, expiresAt])
+  @@index([resource, expiresAt], map: "oauth_access_tokens_resource_expires_idx")
   @@map("oauth_access_tokens")
 }
 
