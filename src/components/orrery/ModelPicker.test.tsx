@@ -1,5 +1,5 @@
 import { afterEach, describe, expect, it, vi } from "vitest";
-import { render, screen, waitFor } from "@testing-library/react";
+import { act, render, screen, waitFor } from "@testing-library/react";
 import userEvent from "@testing-library/user-event";
 import { ModelPicker } from "./ModelPicker";
 
@@ -26,6 +26,27 @@ describe("ModelPicker", () => {
     await userEvent.click(screen.getByRole("radio", { name: /gpt-6-astra/ }));
     await waitFor(() => expect(fetchMock).toHaveBeenCalledWith("/api/agents/codex/model", expect.objectContaining({ method: "PUT", body: JSON.stringify({ model: "gpt-6-astra" }) })));
     expect(screen.getByText("Applies to new sessions.")).toBeInTheDocument();
+  });
+
+  it("keeps the selected agent's settings when an earlier request finishes late", async () => {
+    const two = [...agents, { id: "hermes-lisa", name: "Hermes Lisa", color: "#a78bfa", model: "hermes-model" }];
+    const codex = Promise.withResolvers<Response>();
+    const lisa = {
+      ...settings("hermes-model"),
+      provider: "hermes",
+      options: [{ id: "hermes-model", state: "AVAILABLE" }],
+    };
+    vi.stubGlobal("fetch", vi.fn((url: string) =>
+      url.includes("/codex/") ? codex.promise : Promise.resolve(Response.json(lisa))));
+    render(<ModelPicker agents={two} activeAgentId="codex" />);
+
+    await userEvent.click(screen.getByRole("button", { name: /gpt-5.6-sol/ }));
+    await userEvent.click(screen.getByRole("tab", { name: "Hermes Lisa" }));
+    await screen.findByRole("radio", { name: /hermes-model/ });
+    await act(async () => codex.resolve(Response.json(settings("gpt-5.6-sol"))));
+
+    expect(screen.getByRole("radio", { name: /hermes-model/ })).toBeChecked();
+    expect(screen.queryByRole("radio", { name: /gpt-6-astra/ })).toBeNull();
   });
 
   it("explains a refusal instead of failing silently", async () => {
