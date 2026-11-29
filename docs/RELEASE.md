@@ -64,8 +64,9 @@ runs `migrate`, replaces app and both workers, waits for `/api/health`, `/api/re
 rolled back to the revision that was running. A backup (`postgres.dump`, `redis.rdb`, agents) and a `release.json` land in
 `backups/releases/<time>-<sha>/`.
 
-Production deploys from CI only on `workflow_dispatch`, or on a push to `main` while the repository variable
-`SENTINEL_AUTODEPLOY` is `true`, and always through the `production` environment.
+Every green commit on `main` is deployed automatically by the host autopilot (see [AUTOMATION.md](AUTOMATION.md)), which
+runs exactly this script. The CI `deploy-production` job remains as an optional push-based path (`workflow_dispatch`, or
+`SENTINEL_AUTODEPLOY=true`, plus the `VPS_*` secrets); both take the same host lock.
 
 ## Rolling back
 
@@ -88,15 +89,7 @@ from that revision. It refuses a revision whose compose file lacks any of the se
 delete the one it does not define. Keep `docker image prune` away from `sentinel-os-rollback-*` images until the release
 has settled.
 
-## Repository protections to enable
+## Repository protections
 
-Not applied by any code change; they are settings only an admin can make.
-
-1. **`production` environment → Required reviewers** (and "Prevent self-review"), plus a deployment branch rule of `main`.
-   Today it has no protection rules.
-2. **Ruleset on `main`**: require a pull request, require the `Production readiness` checks (`verify`, `docker`, `smoke`,
-   `browser`, `deploy-gate`), block force pushes and deletions.
-3. Add the production secrets (`VPS_HOST`, `VPS_USER`, `VPS_SSH_KEY`, `VPS_KNOWN_HOSTS`, `VPS_APP_DIR`) to the
-   `production` environment, not the repository. None exist now, so the CI deploy job cannot run; production is deployed
-   by hand on the host.
-4. Leave `SENTINEL_AUTODEPLOY` unset until (1) and (2) are in place.
+Owner-directed configuration (2026-11-29): required checks on `main`, no required human approvals, no required
+reviewers on `production`. The current settings, permissions and how to revoke them are in [AUTOMATION.md](AUTOMATION.md).

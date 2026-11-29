@@ -4,8 +4,8 @@ on:
   pull_request:
   push:
     branches: [main, production/sentinel-operational-hardening]
-  # A deliberate, human-started deploy of the head of main. It runs every check below first, and the
-  # `production` environment's protection rules (required reviewers) still apply.
+  # An on-demand deploy of the head of main. It runs every check below first. Routine deploys need none of this:
+  # the host's autopilot (scripts/deploy/autopilot.sh, docs/AUTOMATION.md) deploys every green commit on main.
   workflow_dispatch:
 
 permissions:
@@ -187,11 +187,10 @@ jobs:
           test "${{ needs.smoke.result }}" = success
           test "${{ needs.browser.result }}" = success
 
-  # Production deploys only when it is asked for, and only from main:
-  #   * workflow_dispatch — someone started it on purpose; or
-  #   * a push to main, and only while the repository variable SENTINEL_AUTODEPLOY is "true".
-  # Without that opt-in a merge to main runs every check and deploys nothing. Neither path replaces the
-  # `production` environment's required-reviewer rule; that is the approval, and this is the second lock.
+  # Push-based alternative to the host autopilot (docs/AUTOMATION.md), which is the primary deployer and needs no
+  # credentials in GitHub. This job runs only from main, on workflow_dispatch or while SENTINEL_AUTODEPLOY is "true",
+  # and only if the VPS_* secrets exist (none do today). The `production` environment carries no required reviewers
+  # by owner directive; do not add an approval step here. Both deployers take the same host lock, so they never overlap.
   deploy-production:
     if: >-
       github.ref == 'refs/heads/main' && (
@@ -252,5 +251,7 @@ jobs:
           cd "\$APP_DIR"
           git fetch --quiet --prune origin main
           git cat-file -e '$RELEASE_SHA^{commit}'
+          exec 9>/run/lock/sentinel-production-deploy.lock
+          flock -w 3600 9
           git show '$RELEASE_SHA:scripts/deploy/release.sh' | APP_DIR="\$APP_DIR" bash -s -- deploy '$RELEASE_SHA'
           REMOTE
