@@ -40,6 +40,9 @@ AUTOMERGE_CUTOFF="${AUTOMERGE_CUTOFF:-}"
 HOLD_LABELS="${HOLD_LABELS:-hold no-automerge}"
 REQUIRED_CHECKS="${REQUIRED_CHECKS:-verify docker smoke browser deploy-gate}"
 MIN_FREE_GB="${MIN_FREE_GB:-10}"
+# Below MIN_FREE_GB, unused Docker build cache older than this is pruned before giving up. Build cache only:
+# never images (rollback snapshots are images), containers, volumes or backups. Empty disables it.
+BUILD_CACHE_PRUNE_AGE="${BUILD_CACHE_PRUNE_AGE:-72h}"
 STATUS_CONTEXT="sentinel/production-deploy"
 
 log() { printf '[autopilot] %s\n' "$*"; }
@@ -167,10 +170,16 @@ deploy_cycle() {
   esac
 
   free_gb="$(df -BG --output=avail "$APP_DIR" | tail -1 | tr -dc 0-9)"
+  if [ "${free_gb:-0}" -lt "$MIN_FREE_GB" ] && [ -n "$BUILD_CACHE_PRUNE_AGE" ]; then
+    log "only ${free_gb}G free; pruning unused build cache older than $BUILD_CACHE_PRUNE_AGE"
+    docker builder prune -f --filter "until=$BUILD_CACHE_PRUNE_AGE" 2>&1 | tail -n1 | sed 's/^/[autopilot] /' || log "build cache prune failed"
+    free_gb="$(df -BG --output=avail "$APP_DIR" | tail -1 | tr -dc 0-9)"
+    log "${free_gb}G free after pruning"
+  fi
   if [ "${free_gb:-0}" -lt "$MIN_FREE_GB" ]; then
     commit_status "$target" pending "waiting: only ${free_gb}G free on the host (needs ${MIN_FREE_GB}G)"
     open_issue_once "disk-$target" "Autopilot: deploy of ${target:0:7} waiting for disk space" \
-      "Only ${free_gb}G is free on the production host; a release needs at least ${MIN_FREE_GB}G for the build, backup and rollback snapshot. Free space and the autopilot retries on its next cycle."
+      "Only ${free_gb}G is free on the production host; a release needs at least ${MIN_FREE_GB}G for the build, backup and rollback snapshot. Unused build cache older than ${BUILD_CACHE_PRUNE_AGE:-(disabled)} was already pruned. Free space (old images, release backups) and the autopilot retries on its next cycle."
     log "main ${target:0:7}: only ${free_gb}G free; waiting"; return 0
   fi
 
