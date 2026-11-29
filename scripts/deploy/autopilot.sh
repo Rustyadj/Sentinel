@@ -44,7 +44,25 @@ STATUS_CONTEXT="sentinel/production-deploy"
 
 log() { printf '[autopilot] %s\n' "$*"; }
 
-[ "$AUTOPILOT_ENABLED" = true ] || { log "disabled (AUTOPILOT_ENABLED=$AUTOPILOT_ENABLED)"; exit 0; }
+# Pausing must stop merges that are already queued, not only new ones: native auto-merge stays armed on GitHub
+# after the switch flips, so every armed PR into an allowed base is disarmed while merging is off.
+disarm_all() {
+  local base num
+  for base in $AUTOMERGE_BASES; do
+    gh pr list -R "$REPO" --state open --base "$base" --limit 100 --json number,autoMergeRequest \
+      --jq '.[] | select(.autoMergeRequest != null) | .number' |
+    while read -r num; do
+      if gh pr merge "$num" -R "$REPO" --disable-auto >/dev/null 2>&1; then log "#$num: auto-merge disabled (merging is paused)"
+      else log "#$num: could not disable auto-merge"; fi
+    done
+  done
+}
+
+if [ "$AUTOPILOT_ENABLED" != true ]; then
+  log "disabled (AUTOPILOT_ENABLED=$AUTOPILOT_ENABLED)"
+  disarm_all
+  exit 0
+fi
 
 mkdir -p "$STATE_DIR/failed" "$STATE_DIR/logs" "$STATE_DIR/notified" "$STATE_DIR/updated" "$(dirname "$LOCK")"
 exec 9>"$LOCK"
@@ -133,14 +151,18 @@ deploy_cycle() {
   target="$(git -C "$APP_DIR" rev-parse 'origin/main^{commit}')"
   running="$(running_commit)"
   [ "$target" != "$running" ] || return 0
-  [ ! -e "$STATE_DIR/failed/$target" ] || return 0   # already failed once: wait for the next commit on main
+  [ ! -e "$STATE_DIR/failed/$target" ] || return 0   # its deploy already failed and rolled back: wait for the next commit
 
   result="$(checks_on "$target")"
   case "$result" in
     pending) log "main ${target:0:7}: required checks still running"; return 0 ;;
     failure:*)
-      touch "$STATE_DIR/failed/$target"
-      commit_status "$target" failure "not deployed: required check '${result#failure:}' did not pass"
+      # Not a permanent verdict: checks_on reads the latest run of each check, so a re-run that passes (a CI flake)
+      # is deployed on a later cycle. The status is posted once per commit.
+      if [ ! -e "$STATE_DIR/notified/checks-$target" ]; then
+        commit_status "$target" failure "not deployed: required check '${result#failure:}' did not pass (re-run it to deploy)"
+        touch "$STATE_DIR/notified/checks-$target"
+      fi
       log "main ${target:0:7}: ${result#failure:} failed; not deploying"; return 0 ;;
   esac
 
@@ -188,7 +210,7 @@ If this was intentional (revoking autonomy), also set \`AUTOPILOT_ENABLED=false\
 }
 
 # `if` rather than `&&`: a function called from an && list runs with set -e switched off.
-if [ "$AUTOMERGE_ENABLED" = true ]; then merge_cycle; fi
+if [ "$AUTOMERGE_ENABLED" = true ]; then merge_cycle; else disarm_all; fi
 drift_cycle
 if [ "$AUTODEPLOY_ENABLED" = true ]; then deploy_cycle; fi
 exit 0
