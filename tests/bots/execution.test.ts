@@ -216,6 +216,37 @@ describe("a bot task end to end (real executor, queue lease, DB; scripted runtim
     expect((await redisKeys(`*orchestration:owner:${queued.id}`)).length).toBe(0);
   });
 
+  it("skips a candidate resolved after the initial reconciliation scan", async () => {
+    const bot = await activeBot({}, [{ serverId: HERMES_BUILTIN_SERVER_ID, toolName: "terminal", permission: "approval" }]);
+    script.events = toolCall("terminal");
+    script.cancelFailures = Infinity;
+    const queued = await delegateToBot(bot.id, { task: "Run it." }, asOwner());
+    await executeOrchestrationRun(queued.id, "initial-worker");
+
+    const findMany = db.orchestrationRun.findMany.bind(db.orchestrationRun);
+    const scan = vi.spyOn(db.orchestrationRun, "findMany").mockImplementationOnce((args) => (async () => {
+      const candidates = await findMany(args);
+      await db.orchestrationRun.update({
+        where: { id: queued.id },
+        data: { status: "cancelled", result: { text: "Already reconciled" } },
+      });
+      return candidates.filter((candidate) => candidate.id === queued.id);
+    })() as ReturnType<typeof findMany>);
+    try {
+      const cancelCalls = script.cancelled;
+      script.cancelFailures = 0;
+      expect(await reconcileUnconfirmedInterruptions()).toEqual({ checked: 1, resolved: 0, errors: 0 });
+      expect(script.cancelled).toBe(cancelCalls);
+      expect(await db.orchestrationRun.findUnique({ where: { id: queued.id } })).toMatchObject({
+        status: "cancelled",
+        result: { text: "Already reconciled" },
+      });
+      expect(await redisKeys(`*orchestration:reconcile:${queued.id}`)).toHaveLength(0);
+    } finally {
+      scan.mockRestore();
+    }
+  });
+
   it("the reconciler never revokes a lease some other worker now holds, and says why when it cannot finish", async () => {
     const bot = await activeBot({}, [{ serverId: HERMES_BUILTIN_SERVER_ID, toolName: "terminal", permission: "approval" }]);
     script.events = toolCall("terminal");
