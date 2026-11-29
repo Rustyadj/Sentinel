@@ -88,6 +88,7 @@ export function useOrreryData(onEvents: (events: OrreryEvent[]) => void): Orrery
   const cursor = useRef<string | undefined>(undefined);
   // The 45s timer, a tab returning to the foreground and Retry can all start a graph read. Only the newest one may apply.
   const graphReadSeq = useRef(0);
+  const focusRecheckOffset = useRef(0);
   const onEventsRef = useRef(onEvents);
   const pollNow = useRef<() => void>(() => undefined);
   const loadNow = useRef<() => void>(() => undefined);
@@ -124,10 +125,17 @@ export function useOrreryData(onEvents: (events: OrreryEvent[]) => void): Orrery
         if (cancelled || seq !== graphReadSeq.current) return;   // a newer read started; this answer is stale
         applyBaseRead(store.current, payload);
         attempted.current.clear();
-        // A partial read cannot prove a focus node is gone, so ask about each one.
-        if (payload.partial) {
-          await Promise.all([...store.current.focus.keys()].slice(0, FOCUS_RECHECK_LIMIT).map((id) => readFocus(id)));
+        // A partial read cannot prove a focus node is gone. Rotate through the
+        // cached neighborhoods while bounding the number of requests per refresh.
+        const focusIds = [...store.current.focus.keys()];
+        if (payload.partial && focusIds.length) {
+          const start = focusRecheckOffset.current % focusIds.length;
+          const batch = focusIds.slice(start, start + FOCUS_RECHECK_LIMIT);
+          await Promise.all(batch.map((id) => readFocus(id)));
           if (cancelled || seq !== graphReadSeq.current) return;
+          focusRecheckOffset.current = start + batch.length;
+        } else {
+          focusRecheckOffset.current = 0;
         }
         rebuild();
         setPartial(Boolean(payload.partial));
