@@ -73,8 +73,9 @@ merge_cycle() {
     fi
     gh pr list -R "$REPO" --state open --base "$base" --limit 100 \
       --json number,isDraft,isCrossRepository,author,labels,createdAt,autoMergeRequest,mergeStateStatus,headRefOid \
-      --jq '.[] | [.number, .isDraft, .isCrossRepository, .author.login, ([.labels[].name] | join(",")), .createdAt,
+      --jq '.[] | [.number, .isDraft, .isCrossRepository, .author.login, ("," + ([.labels[].name] | join(",")) + ","), .createdAt,
                    (.autoMergeRequest != null), .mergeStateStatus, .headRefOid] | @tsv' |
+    # Tab is IFS whitespace, so an empty field would collapse and shift the rest: labels is never empty (",a,b," / ",,").
     while IFS=$'\t' read -r num draft cross author labels created armed state head; do
       local why=""
       [ "$draft" = false ] || why="draft"
