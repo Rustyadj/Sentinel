@@ -1,5 +1,5 @@
 import { describe, expect, it } from "vitest";
-import { allowedAttempts, decideStep, retryDelayMs } from "./policy";
+import { allowedAttempts, decideStep, retryDelayMs, standingAuthorityScope } from "./policy";
 import { assertValidPlan, businessSetupPlan, normalizeDomain, planObjective } from "./planner";
 import { WORKFORCE_ROLES, roleAllowsTool } from "./roles";
 import type { AutonomyLevel, StepImpact } from "./types";
@@ -35,10 +35,31 @@ describe("autonomy policy", () => {
     expect(decideStep({ ...base, level: 4, impact: "write", estimatedCostCents: 100, spentCents: 900, budgetCents: 1000 }).action).toBe("execute");
   });
 
-  it("retries scale with autonomy and back off", () => {
-    expect(allowedAttempts(2, 5)).toBe(1);
-    expect(allowedAttempts(3, 5)).toBe(2);
-    expect(allowedAttempts(4, 5)).toBe(5);
+  it("standing authority never buys past the objective's budget, even for always-gated steps", () => {
+    // The planned 2,000¢ domain registration on a zero-budget objective: decideStep reports always_gated, not budget.
+    const zeroBudget = { ...base, level: 4 as AutonomyLevel, impact: "financial" as StepImpact, estimatedCostCents: 2_000, budgetCents: 0 };
+    expect(decideStep(zeroBudget)).toMatchObject({ action: "approve", code: "always_gated" });
+    expect(standingAuthorityScope(zeroBudget)).toBe("none");
+    expect(standingAuthorityScope({ ...zeroBudget, budgetCents: 2_000 })).toBe("workspace");
+  });
+
+  it("supervised mode accepts only objective-scoped grants, consequential steps included", () => {
+    for (const impact of ["financial", "legal", "destructive", "credential", "write"] as StepImpact[]) {
+      const input = { ...base, level: 2 as AutonomyLevel, impact, budgetCents: 1_000_000 };
+      expect(decideStep(input).action).toBe("approve");
+      expect(standingAuthorityScope(input)).toBe("objective");
+    }
+    expect(standingAuthorityScope({ ...base, level: 3, impact: "financial", budgetCents: 1_000_000 })).toBe("workspace");
+  });
+
+  it("a failed attempt does not end a step: every executing level recovers within the step limit and recovery budget", () => {
+    // Autonomy-first: failure recovery is a configurable budget, not a property of the autonomy level.
+    expect(allowedAttempts(1, 5)).toBe(1); // advisory never executes
+    expect(allowedAttempts(2, 5)).toBe(5);
+    expect(allowedAttempts(3, 5)).toBe(5);
+    expect(allowedAttempts(4, 3)).toBe(3); // the step's own limit caps it
+    expect(allowedAttempts(4, 9, 2)).toBe(3); // recovery budget 2 = 1 attempt + 2 recoveries
+    expect(allowedAttempts(3, 5, 0)).toBe(1);
     expect(retryDelayMs(1)).toBe(30_000);
     expect(retryDelayMs(2)).toBe(60_000);
     expect(retryDelayMs(30)).toBe(15 * 60_000);
