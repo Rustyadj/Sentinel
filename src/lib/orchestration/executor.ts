@@ -1,3 +1,4 @@
+import { randomUUID } from "node:crypto";
 import type { Prisma } from "@prisma/client";
 import { db } from "@/lib/db";
 import { getAdapterForRuntime } from "@/lib/agents/runtime/service";
@@ -296,18 +297,26 @@ export async function reconcileUnconfirmedInterruptions(limit = 20): Promise<{ c
   const candidates = await db.orchestrationRun.findMany({ where: { botId: { not: null }, status: "cancelling" }, orderBy: { updatedAt: "asc" }, take: 200 });
   const pending = candidates.filter((run) => (run.result as { interruptUnconfirmed?: unknown } | null)?.interruptUnconfirmed).slice(0, limit);
   let resolved = 0; let errors = 0;
-  for (const run of pending) {
-    const reconcileKey = `sentinel:orchestration:reconcile:${run.id}`;
-    if (!await redisAcquireLease(reconcileKey, orchestrationWorkerId(), 60)) continue;
-    const record = (run.result as unknown as { interruptUnconfirmed: PendingInterruption }).interruptUnconfirmed;
-    // Whatever goes wrong is recorded on the run itself (and logged), never swallowed: a task that stays open
-    // because its reconciliation keeps failing has to say why to whoever looks at it.
-    const noteFailure = async (message: string) => {
+  for (const candidate of pending) {
+    const reconcileKey = `sentinel:orchestration:reconcile:${candidate.id}`;
+    const leaseOwner = randomUUID();
+    if (!await redisAcquireLease(reconcileKey, leaseOwner, 60)) continue;
+    let noteFailure = async (message: string) => {
       errors += 1;
-      console.error(`[reconcile] run ${run.id}: ${message}`);
-      await db.orchestrationRun.update({ where: { id: run.id }, data: { result: json({ ...(run.result as object), interruptUnconfirmed: { ...record, lastCheckedAt: new Date().toISOString(), checks: record.checks + 1, lastMessage: message } }) } }).catch(() => undefined);
+      console.error(`[reconcile] run ${candidate.id}: ${message}`);
     };
     try {
+      // A previous lease holder may have resolved this candidate since the scan.
+      const run = await db.orchestrationRun.findUnique({ where: { id: candidate.id } });
+      if (!run || run.status !== "cancelling") continue;
+      const record = (run.result as unknown as { interruptUnconfirmed?: PendingInterruption } | null)?.interruptUnconfirmed;
+      if (!record) continue;
+
+      const logFailure = noteFailure;
+      noteFailure = async (message: string) => {
+        await logFailure(message);
+        await db.orchestrationRun.update({ where: { id: run.id }, data: { result: json({ ...(run.result as object), interruptUnconfirmed: { ...record, lastCheckedAt: new Date().toISOString(), checks: record.checks + 1, lastMessage: message } }) } }).catch(() => undefined);
+      };
       if (!run.resolvedAgentId) { await noteFailure("the run has no runtime to ask"); continue; }
       const { adapter } = await getAdapterForRuntime(run.resolvedAgentId);
       const outcome = await interruptSession(adapter, record.sessionId);
@@ -338,7 +347,7 @@ export async function reconcileUnconfirmedInterruptions(limit = 20): Promise<{ c
     } catch (error) {
       await noteFailure(error instanceof Error ? error.message : String(error));
     } finally {
-      await redisReleaseLease(reconcileKey, orchestrationWorkerId());
+      await redisReleaseLease(reconcileKey, leaseOwner);
     }
   }
   return { checked: pending.length, resolved, errors };
