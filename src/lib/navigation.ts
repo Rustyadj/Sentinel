@@ -58,7 +58,7 @@ export const SHELL_NAV_GROUPS: NavGroup[] = [
   },
   {
     id: "watch", label: "Watch", items: [
-      { id: "graph",    label: "Live graph", icon: "Radar",    href: "/graph" },
+      { id: "graph",    label: "Graph",      icon: "Radar",    href: "/graph" },
       { id: "activity", label: "Activity",   icon: "Activity", href: "/activity" },
       { id: "memory",   label: "Memory",     icon: "BookOpen", href: "/memory" },
     ],
