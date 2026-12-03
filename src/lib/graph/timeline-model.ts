@@ -57,9 +57,25 @@ export function startOf(node: TimelineNode, axis: TimeAxis): number {
   return ms(axis === "recorded" ? node.recordedAt : node.validFrom);
 }
 
-export function nodeState(node: TimelineNode, t: number, axis: TimeAxis): NodeState {
+type Lookup = (id: string) => TimelineNode | undefined;
+
+/**
+ * When a fact stops holding on this axis. On the recorded axis a superseded
+ * fact holds until its successor was written down, not until the successor's
+ * valid start, so the view never shows a gap Sentinel did not know about.
+ */
+export function endOf(node: TimelineNode, axis: TimeAxis, lookup?: Lookup): number | null {
+  if (!node.validTo) return null;
+  const end = ms(node.validTo);
+  if (axis !== "recorded" || !node.supersededById) return end;
+  const next = lookup?.(node.supersededById);
+  return next ? Math.max(end, ms(next.recordedAt)) : end;
+}
+
+export function nodeState(node: TimelineNode, t: number, axis: TimeAxis, lookup?: Lookup): NodeState {
   if (t < startOf(node, axis)) return "future";
-  if (node.validTo && t >= ms(node.validTo)) return "past";
+  const end = endOf(node, axis, lookup);
+  if (end !== null && t >= end) return "past";
   return "live";
 }
 
@@ -83,8 +99,10 @@ export interface Snapshot {
 }
 
 export function snapshot(graph: TimelineGraph, t: number, opts: { axis: TimeAxis; history: boolean }): Snapshot {
+  const byId = new Map(graph.nodes.map((n) => [n.id, n]));
+  const lookup = (id: string) => byId.get(id);
   const state = new Map<string, NodeState>();
-  for (const node of graph.nodes) state.set(node.id, nodeState(node, t, opts.axis));
+  for (const node of graph.nodes) state.set(node.id, nodeState(node, t, opts.axis, lookup));
   const shown = (id: string) => {
     const s = state.get(id);
     return s === "live" || (s === "past" && opts.history);
@@ -242,11 +260,21 @@ export function layoutTimeline(graph: TimelineGraph): Map<string, Point> {
     });
   }
 
+  // Versions step outward until the edge of the stage, then step sideways,
+  // so every version of a long chain keeps its own seat.
+  const RADIAL_STEP = 0.07;
+  const OUTER = 0.97;
+  const ANGULAR_STEP = 0.075;
   const points = new Map<string, Point>();
   for (const node of graph.nodes) {
     const seat = seatAngle.get(rootOf(node.id))!;
-    const r = Math.min(0.97, seat.ring + (versionIndex.get(node.id) ?? 0) * 0.07) * half;
-    points.set(node.id, { x: cx + Math.cos(seat.angle) * r * aspect, y: cy + Math.sin(seat.angle) * r });
+    const k = versionIndex.get(node.id) ?? 0;
+    const fit = Math.max(0, Math.floor((OUTER - seat.ring) / RADIAL_STEP + 1e-9));
+    const radial = Math.min(k, fit);
+    const sideways = k - radial;
+    const r = Math.min(OUTER, seat.ring + radial * RADIAL_STEP) * half;
+    const angle = seat.angle + sideways * ANGULAR_STEP;
+    points.set(node.id, { x: cx + Math.cos(angle) * r * aspect, y: cy + Math.sin(angle) * r });
   }
   return points;
 }
@@ -275,11 +303,12 @@ export function changeEvents(graph: TimelineGraph, axis: TimeAxis): ChangeEvent[
     if (!successors.has(node.id)) {
       events.push({ at: startOf(node, axis), kind: "added", nodeId: node.id, title: `${node.title} added`, detail: null });
     }
-    if (node.validTo) {
+    const end = endOf(node, axis, (id) => byId.get(id));
+    if (end !== null) {
       const next = node.supersededById ? byId.get(node.supersededById) : undefined;
       events.push(next
-        ? { at: ms(node.validTo), kind: "superseded", nodeId: next.id, title: `${next.title} supersedes ${node.title}`, detail: next.changeReason }
-        : { at: ms(node.validTo), kind: "closed", nodeId: node.id, title: `${node.title} closed`, detail: node.changeReason });
+        ? { at: end, kind: "superseded", nodeId: next.id, title: `${next.title} supersedes ${node.title}`, detail: next.changeReason }
+        : { at: end, kind: "closed", nodeId: node.id, title: `${node.title} closed`, detail: node.changeReason });
     }
   }
   for (const edge of graph.edges) {

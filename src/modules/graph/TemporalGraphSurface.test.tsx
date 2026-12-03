@@ -73,6 +73,15 @@ describe("TemporalGraphSurface", () => {
     expect(screen.getByText(/3 facts valid/)).toBeInTheDocument();
   });
 
+  it("keeps a jump to an older fact inside the loaded window", async () => {
+    serve({ ...graph, nodes: [...graph.nodes, node("old", "Founding decision", "Decision", 400)] });
+    render(<TemporalGraphSurface />);
+    fireEvent.pointerDown(await screen.findByRole("button", { name: /^Decision: Founding decision$/ }));
+    await userEvent.click(screen.getByRole("button", { name: "Jump to valid from" }));
+    expect(screen.getByRole("slider", { name: "Point in time" })).toHaveValue("0");
+    expect(screen.getByRole("slider", { name: "Point in time" })).toHaveAttribute("aria-valuetext", expect.stringContaining("2026"));
+  });
+
   it("says what failed and retries in place", async () => {
     const fetchMock = serve({ error: "Unauthorized" }, 401);
     render(<TemporalGraphSurface />);

@@ -59,6 +59,18 @@ describe("node state", () => {
     expect(nodeState(lead5, at(59), "recorded")).toBe("live");
   });
 
+  it("on the recorded axis, keeps a superseded fact until its successor was recorded", () => {
+    const v1 = graph.nodes.find((n) => n.id === "price-v1")!;
+    const lookup = (id: string) => graph.nodes.find((n) => n.id === id);
+    expect(nodeState(v1, at(61), "recorded", lookup)).toBe("live");
+    expect(nodeState(v1, at(62), "recorded", lookup)).toBe("past");
+    const s61 = snapshot(graph, at(61), { axis: "recorded", history: false });
+    expect(s61.visible.map((n) => n.id)).toContain("price-v1");
+    expect(s61.visible.map((n) => n.id)).not.toContain("price-v2");
+    const recorded = changeEvents(graph, "recorded").find((e) => e.kind === "superseded")!;
+    expect(recorded.at).toBe(at(62));
+  });
+
   it("closes a fact at validTo, exclusive", () => {
     const v1 = graph.nodes.find((n) => n.id === "price-v1")!;
     expect(nodeState(v1, at(59), "valid")).toBe("live");
@@ -136,6 +148,16 @@ describe("layout", () => {
     const b = points.get("price-v2")!;
     const angle = (p: { x: number; y: number }) => Math.atan2(p.y - center.y, p.x - center.x);
     expect(Math.abs(angle(a) - angle(b))).toBeLessThan(0.01);
+  });
+});
+
+describe("long supersession chains", () => {
+  it("gives every version its own seat", () => {
+    const versions = Array.from({ length: 6 }, (_, i) =>
+      node(`note-v${i + 1}`, "Note", i * 10, i < 5 ? { validTo: D(i * 10 + 10), supersededById: `note-v${i + 2}` } : {}));
+    const points = layoutTimeline({ ...graph, nodes: versions, edges: [] });
+    const seats = new Set([...points.values()].map((p) => `${p.x.toFixed(1)},${p.y.toFixed(1)}`));
+    expect(seats.size).toBe(6);
   });
 });
 

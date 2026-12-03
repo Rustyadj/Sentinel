@@ -152,7 +152,8 @@ function TimelineView({ graph }: { graph: TimelineGraph }) {
     }
     setPlaying(true);
   };
-  const scrubTo = (next: number) => { setPlaying(false); setT(next); };
+  // Only moments inside the loaded window can be shown faithfully.
+  const scrubTo = (next: number) => { setPlaying(false); setT(Math.min(to, Math.max(from, next))); };
 
   return (
     <div className="flex h-full min-h-0 flex-col">
