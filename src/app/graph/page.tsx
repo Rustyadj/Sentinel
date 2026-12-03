@@ -1,5 +1,5 @@
-import { WatchSurface } from "@/modules/watch/WatchSurface";
+import { TemporalGraphSurface } from "@/modules/graph/TemporalGraphSurface";
 
 export default function GraphPage() {
-  return <WatchSurface />;
+  return <TemporalGraphSurface />;
 }
