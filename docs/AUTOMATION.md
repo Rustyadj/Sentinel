@@ -41,7 +41,9 @@ Each cycle:
 3. **Deploy.** If `origin/main` is not what the app container runs, and the `verify`, `docker`, `smoke`, `browser`
    and `deploy-gate` check runs on that exact commit all succeeded, it runs that commit's own `release.sh deploy`.
    It posts a `sentinel/production-deploy` commit status (pending → success/failure). A commit whose checks failed is
-   deployed if a re-run of those checks passes; a commit whose deploy failed (and rolled back) is not retried. It waits (and opens one issue) when the host has under `MIN_FREE_GB` free.
+   deployed if a re-run of those checks passes; a commit whose deploy failed (and rolled back) is not retried. Under `MIN_FREE_GB` free it first prunes unused Docker build
+   cache older than `BUILD_CACHE_PRUNE_AGE` (72h; build cache only — never images, which hold rollback snapshots, nor
+   volumes or backups), then waits and opens one issue if space is still short.
 
 ### Eligible pull requests
 
