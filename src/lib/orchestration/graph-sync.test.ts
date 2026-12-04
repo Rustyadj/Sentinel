@@ -1,7 +1,10 @@
-import { afterAll, describe, expect, it } from "vitest";
+import { afterAll, describe, expect, it, vi } from "vitest";
+import { randomUUID } from "node:crypto";
+import * as registry from "@/lib/agents/registry";
 import { db } from "@/lib/db";
 import { makeUser } from "../../../tests/neural-engine/db-setup";
 import { emitCollaborationEvent } from "./event-bus";
+import { syncGraphForEvent } from "./graph-sync";
 
 afterAll(async () => db.$disconnect());
 
@@ -75,6 +78,33 @@ describe("syncGraphForEvent (via emitCollaborationEvent)", () => {
     );
     expect(createdByEdge).toBeTruthy();
   }, SYNC_TEST_TIMEOUT_MS);
+
+  it("shares one creator node across concurrent task projections", async () => {
+    const user = await makeUser();
+    const agentId = `graph-sync-${randomUUID()}`;
+    const creator = registry.getVpsAgent("hermes-lisa")!;
+    const getVpsAgent = vi.spyOn(registry, "getVpsAgent").mockReturnValue({ ...creator, id: agentId });
+    try {
+      const tasks = await Promise.all(Array.from({ length: 12 }, async () => {
+        const room = await makeRoom(user.id);
+        const task = await db.task.create({
+          data: { chatRoomId: room.id, title: "Concurrent graph task", createdByAgentId: agentId },
+        });
+        return { roomId: room.id, taskId: task.id };
+      }));
+      await Promise.all(tasks.map(({ roomId, taskId }) => syncGraphForEvent(roomId, "task.created", { taskId })));
+
+      const agentNodes = await db.knowledgeObject.findMany({
+        where: { sourceType: "collaboration_agent", sourceId: agentId },
+        include: { toEdges: { where: { type: "created_by" }, include: { fromObject: true } } },
+      });
+      expect(agentNodes).toHaveLength(1);
+      expect(agentNodes[0].toEdges.map(({ fromObject }) => fromObject.sourceId).sort())
+        .toEqual(tasks.map(({ taskId }) => taskId).sort());
+    } finally {
+      getVpsAgent.mockRestore();
+    }
+  });
 
   it("creates a Decision node and belongs_to/created_by/references edges when decision.created carries a decisionId", async () => {
     const user = await makeUser();
