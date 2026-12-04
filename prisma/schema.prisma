@@ -366,6 +366,10 @@ model MemoryIngestionDecision {
   expectedRetrievalValue Float   @default(0)
   needsModelReview       Boolean @default(false)
 
+  /// Scoped digest of a caller-supplied ingestion key. Null for unkeyed writes.
+  idempotencyKey     String? @unique
+  idempotencyVerdict Json?
+
   owner       String
   projectId   String?
   workspaceId String?

@@ -8,6 +8,7 @@ import { authorizeOperation } from "@/lib/autonomy/authority-store";
 import { operationForStep } from "@/lib/autonomy/authority";
 import { getAutonomySettings } from "@/lib/autonomy/settings-store";
 import { RUNS_AFTER_SETTLED_DEPENDENCIES } from "./planner";
+import { hasPassedVerification, MEMORY_QUEUED, processObjectiveMemory } from "./memory-writeback";
 import { roleAllowsTool } from "./roles";
 import { getTool, type DependencyState, type ToolContext, type ToolDeps, type ToolResult } from "./tools";
 import {
@@ -73,6 +74,7 @@ export async function tickObjectives(workerId: string, deps: ToolDeps, limit = 1
       await releaseObjective(id, workerId);
     }
   }
+  await processObjectiveMemory(limit);
   return { advanced };
 }
 
@@ -135,7 +137,7 @@ async function applyResult(objective: Objective, step: ObjectiveStep, result: To
   const level = parseAutonomyLevel(objective.autonomyLevel) ?? 2;
   switch (result.status) {
     case "completed": {
-      if (!result.verification.passed) {
+      if (!hasPassedVerification({ status: result.status, verification: result.verification })) {
         return applyResult(objective, step, { status: "failed", error: "Tool returned completed without passing verification." }, attemptNumber);
       }
       const cost = Math.max(0, Math.round(result.costCents ?? 0));
@@ -334,21 +336,29 @@ function deriveStatus(steps: ObjectiveStep[]): ObjectiveStatus {
   // open approval is what the objective is really waiting for.
   if (statuses.some((s) => s === "waiting_approval")) return "waiting_approval";
   if (statuses.some((s) => s === "pending")) return "running";
-  if (statuses.every((s) => s === "completed")) return "completed";
+  if (steps.length && steps.every(hasPassedVerification)) return "completed";
+  if (statuses.every((s) => s === "completed")) return "failed";
   if (statuses.some((s) => s === "failed")) return "failed";
   return "blocked";
 }
 
 export function buildReport(objective: Pick<Objective, "title" | "spentCents" | "budgetCents">, steps: ObjectiveStep[]): CompletionReport {
-  const item = (s: ObjectiveStep): CompletionReportItem => ({
-    key: s.key, title: s.title, role: s.role, status: s.status as StepStatus,
-    detail: s.status === "completed" ? `Verified: ${(asRecord(s.verification).checks as { name: string }[] | undefined)?.map((c) => c.name).join("; ") ?? "yes"}` : (s.blockedReason ?? s.error ?? s.status),
-    unblockRequest: s.status === "blocked" || s.status === "advised" ? s.unblockRequest : undefined,
-  });
-  const completed = steps.filter((s) => s.status === "completed").map(item);
-  const blocked = steps.filter((s) => s.status === "blocked" || s.status === "advised").map(item);
-  const failed = steps.filter((s) => s.status === "failed" || s.status === "cancelled").map(item);
-  const pending = steps.filter((s) => !["completed", "blocked", "advised", "failed", "cancelled"].includes(s.status)).map(item);
+  const item = (s: ObjectiveStep): CompletionReportItem => {
+    const status = s.status === "completed" && !hasPassedVerification(s) ? "failed" : s.status as StepStatus;
+    const checks = asRecord(s.verification).checks;
+    const detail = status === "completed" && Array.isArray(checks)
+      ? `Verified: ${checks.map((check) => asRecord(check).name).join("; ")}`
+      : s.status === "completed" ? "Step verification was incomplete." : (s.blockedReason ?? s.error ?? s.status);
+    return {
+      key: s.key, title: s.title, role: s.role, status, detail,
+      unblockRequest: status === "blocked" || status === "advised" ? s.unblockRequest : undefined,
+    };
+  };
+  const items = steps.map(item);
+  const completed = items.filter((s) => s.status === "completed");
+  const blocked = items.filter((s) => s.status === "blocked" || s.status === "advised");
+  const failed = items.filter((s) => s.status === "failed" || s.status === "cancelled");
+  const pending = items.filter((s) => !SETTLED_STEP_STATUSES.includes(s.status));
   return {
     generatedAt: new Date().toISOString(),
     summary: `${objective.title}: ${completed.length}/${steps.length} steps completed and verified, ${blocked.length} blocked, ${failed.length} failed, ${pending.length} pending.`,
@@ -382,10 +392,22 @@ export async function advanceObjective(objectiveId: string, deps: ToolDeps): Pro
     if (!ACTIVE_OBJECTIVE_STATUSES.includes(current.status as ObjectiveStatus)) return current.status as ObjectiveStatus;
     const settled = status !== "running" && status !== "waiting_approval";
     const report = buildReport(current, after);
-    await db.objective.updateMany({
-      where: { id: objectiveId, status: { in: [...ACTIVE_OBJECTIVE_STATUSES] } },
-      data: { status, report: json(report), ...(settled ? { completedAt: new Date() } : {}) },
+    const updated = await db.$transaction(async (tx) => {
+      const result = await tx.objective.updateMany({
+        where: { id: objectiveId, status: { in: [...ACTIVE_OBJECTIVE_STATUSES] } },
+        data: { status, report: json(report), ...(settled ? { completedAt: new Date() } : {}) },
+      });
+      if (result.count && status === "completed") {
+        await tx.objectiveEvent.create({
+          data: { objectiveId, type: MEMORY_QUEUED, message: "Verified objective queued for memory write-back." },
+        });
+      }
+      return result.count;
     });
+    if (!updated) {
+      const latest = await db.objective.findUniqueOrThrow({ where: { id: objectiveId }, select: { status: true } });
+      return latest.status as ObjectiveStatus;
+    }
     if (status !== current.status) await recordEvent(objectiveId, "objective.status", `Objective is now ${status}. ${report.summary}`);
     if (settled || !progressed) return status;
   }
