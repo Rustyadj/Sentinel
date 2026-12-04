@@ -3,6 +3,7 @@ import { db } from "@/lib/db";
 import { normalizeEmail } from "@/lib/auth/email";
 import { writeAuditLog } from "@/lib/workspaces/audit";
 import { ensureHomeOrganization, getOrgRole, setOrgMember } from "./organization";
+import { getMemberRole, setMemberRole } from "./organizations";
 import { userCanShareProject } from "./project-access";
 import { canManagePeople, isInvitableOrgRole, isProjectRole, type OrgRole } from "./roles";
 import { hashInvitationToken } from "./token";
@@ -22,6 +23,8 @@ export interface CreateInvitationInput {
   scope: "organization" | "project";
   role: string;
   projectId?: string;
+  /** For scope "organization": which one. Omitted means the home organization. */
+  organizationId?: string;
   email?: string | null;
   note?: string | null;
   expiresInDays?: number;
@@ -29,20 +32,29 @@ export interface CreateInvitationInput {
 
 /** Creates an invitation and returns the token exactly once. It cannot be recovered afterwards. */
 export async function createInvitation(input: CreateInvitationInput, inviterId: string) {
-  const org = await ensureHomeOrganization();
+  const home = await ensureHomeOrganization();
+  const org = input.scope === "organization" && input.organizationId && input.organizationId !== home.id
+    ? await db.organization.findUnique({ where: { id: input.organizationId } })
+    : home;
+  if (!org) throw new InvitationError("Organization not found.", 404);
   const days = Math.min(Math.max(Math.round(input.expiresInDays ?? DEFAULT_DAYS), 1), MAX_DAYS);
   const email = input.email?.trim() ? normalizeEmail(input.email) : null;
   if (email && !/^[^\s@]+@[^\s@]+\.[^\s@]+$/.test(email)) throw new InvitationError("That email address is not valid.", 400);
 
   // Inviting is something the team does. A guest was let in to one project;
   // that does not include letting further people in, even to a project of their own.
+  // An independent organization's own admins decide who joins it, whatever their standing on this deployment.
   const inviter = await db.user.findUnique({ where: { id: inviterId }, select: { accessScope: true } });
-  if (inviter?.accessScope !== "member") throw new InvitationError("Only people on the team can invite others.", 403);
+  const independent = org.kind !== "home";
+  if (!independent && inviter?.accessScope !== "member") throw new InvitationError("Only people on the team can invite others.", 403);
 
   let projectId: string | null = null;
   if (input.scope === "organization") {
     if (!isInvitableOrgRole(input.role)) throw new InvitationError("Choose admin, operator or member.", 400);
-    if (!canManagePeople(await getOrgRole(inviterId))) throw new InvitationError("Only owners and admins can invite people to the team.", 403);
+    const inviterRole = await getMemberRole(org.id, inviterId);
+    // Someone outside an independent organization learns nothing about it.
+    if (independent && !inviterRole) throw new InvitationError("Organization not found.", 404);
+    if (!canManagePeople(inviterRole)) throw new InvitationError("Only owners and admins can invite people to the team.", 403);
   } else if (input.scope === "project") {
     if (!isProjectRole(input.role)) throw new InvitationError("Choose editor or viewer.", 400);
     const project = input.projectId
@@ -144,11 +156,14 @@ export async function acceptInvitation(token: string, user: { id: string; email:
   if (claimed.count !== 1) throw new InvitationError("This invitation has already been used.", 410);
 
   if (invitation.scope === "organization") {
-    const current = await getOrgRole(user.id);
+    const home = await ensureHomeOrganization();
+    const organizationId = invitation.organizationId ?? home.id;
+    const current = organizationId === home.id ? await getOrgRole(user.id) : await getMemberRole(organizationId, user.id);
     // Never lowers anyone: an owner or admin following a member link keeps their role.
     const rank: Record<OrgRole, number> = { member: 1, operator: 2, admin: 3, owner: 4 };
     if (!current || rank[invitation.role as OrgRole] > rank[current]) {
-      await setOrgMember({ userId: user.id, role: invitation.role as OrgRole, actorId: invitation.invitedById });
+      if (organizationId === home.id) await setOrgMember({ userId: user.id, role: invitation.role as OrgRole, actorId: invitation.invitedById });
+      else await setMemberRole(organizationId, { userId: user.id, role: invitation.role as OrgRole, actorId: invitation.invitedById });
     }
   } else if (invitation.projectId) {
     const project = await db.project.findUnique({ where: { id: invitation.projectId }, select: { userId: true } });
@@ -171,14 +186,22 @@ export async function acceptInvitation(token: string, user: { id: string; email:
     userId: user.id, projectId: invitation.projectId, action: "invitation.accepted", entityType: "invitation", entityId: invitation.id,
     details: { scope: invitation.scope, role: invitation.role },
   });
-  return { scope: invitation.scope as "organization" | "project", projectId: invitation.projectId };
+  return { scope: invitation.scope as "organization" | "project", projectId: invitation.projectId, organizationId: invitation.organizationId };
 }
 
-/** Invitations the caller may see: everything for people managers, otherwise only the ones they sent. */
-export async function listInvitations(userId: string) {
-  const manages = canManagePeople(await getOrgRole(userId));
+/**
+ * Invitations the caller may see: everything for people managers, otherwise
+ * only the ones they sent. Without an organization this is the home team's
+ * list (and project invitations); an independent organization's invitations
+ * are listed only within it, to its own members.
+ */
+export async function listInvitations(userId: string, organizationId?: string) {
+  const home = await ensureHomeOrganization();
+  const inOrg = organizationId && organizationId !== home.id ? organizationId : null;
+  const manages = canManagePeople(inOrg ? await getMemberRole(inOrg, userId) : await getOrgRole(userId));
+  const scope = inOrg ? { organizationId: inOrg } : { OR: [{ organizationId: null }, { organizationId: home.id }] };
   const rows = await db.invitation.findMany({
-    where: manages ? {} : { invitedById: userId },
+    where: manages ? scope : { AND: [scope, { invitedById: userId }] },
     include: {
       invitedBy: { select: { name: true, email: true } },
       acceptedBy: { select: { name: true, email: true } },
@@ -197,7 +220,10 @@ export async function listInvitations(userId: string) {
 
 export async function revokeInvitation(id: string, userId: string) {
   const invitation = await db.invitation.findUnique({ where: { id } });
-  const manages = canManagePeople(await getOrgRole(userId));
+  const home = await ensureHomeOrganization();
+  const manages = invitation?.organizationId && invitation.organizationId !== home.id
+    ? canManagePeople(await getMemberRole(invitation.organizationId, userId))
+    : canManagePeople(await getOrgRole(userId));
   if (!invitation || (!manages && invitation.invitedById !== userId)) throw new InvitationError("Invitation not found.", 404);
   if (invitationState(invitation) !== "pending") throw new InvitationError("Only a pending invitation can be withdrawn.", 409);
   await db.invitation.update({ where: { id }, data: { revokedAt: new Date() } });

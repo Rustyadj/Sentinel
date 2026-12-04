@@ -74,6 +74,7 @@ export const SHELL_NAV_GROUPS: NavGroup[] = [
   {
     id: "team", label: "Team", items: [
       { id: "people",  label: "People",  icon: "Users",     href: "/people" },
+      { id: "organizations", label: "Organizations", icon: "Landmark", href: "/organizations", guest: true },
       // Where each change currently sits and whether production matches main.
       { id: "control", label: "Control", icon: "GitBranch", href: "/control" },
     ],
