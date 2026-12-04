@@ -5,7 +5,7 @@ import { db } from "@/lib/db";
 import { findEmailIdentities } from "@/lib/auth/identity";
 import { AUTH_RATE_LIMITS, clientAddress, consumeAuthAttempt, tooManyAttempts } from "@/lib/auth/rate-limit";
 import { isSignupAllowed, SIGNUP_CLOSED_MESSAGE } from "@/lib/auth/signup-policy";
-import { acceptInvitation, findOpenInvitation, invitationAdmits } from "@/lib/people/invitations";
+import { acceptInvitation, findOpenInvitation, invitationAdmits, invitationJoinsTeam } from "@/lib/people/invitations";
 import { peopleErrorResponse } from "@/lib/people/http";
 
 const EMAIL_PATTERN = /^[^\s@]+@[^\s@]+\.[^\s@]+$/;
@@ -71,9 +71,10 @@ export async function POST(req: Request) {
   const name = typeof body.name === "string" && body.name.trim() ? body.name.trim().slice(0, 120) : email.split("@")[0];
 
   const user = await db.user.create({
-    // Someone invited to a project is a guest: they reach that project and
-    // are not enrolled in the shared workspaces. Joining the team makes a member.
-    data: { email, name, passwordHash, accessScope: invitation?.scope === "project" ? "guest" : "member" },
+    // Someone invited to a project or to an independent organization is a
+    // guest: they reach that project or organization and are not enrolled in
+    // the shared workspaces. Only joining the home team makes a member.
+    data: { email, name, passwordHash, accessScope: (await invitationJoinsTeam(invitation)) ? "member" : "guest" },
     select: { id: true, email: true, name: true },
   });
 

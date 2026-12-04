@@ -47,8 +47,9 @@ import { assignAgentOwner, authorizeAgentFor } from "@/lib/board/agents";
 import { actOnProposal, convertToProject, createProposal, decideCommitment, getProposalDetail, offerCommitment, setBoardSuspended, submitProposal, updateDraft } from "@/lib/board/proposals";
 import { discardDraft, listPrivateMessages, raiseDraft, sendPrivateMessage } from "@/lib/board/representative";
 import { recoverIfStalled } from "@/lib/board/runner";
-import { appointRepresentative, listSeats } from "@/lib/board/seats";
+import { appointRepresentative, listSeats, vacateSeat } from "@/lib/board/seats";
 import { applyChartOperation, getChart, parseChartOperation, shareAgent } from "@/lib/people/org-chart";
+import { ensureHomeOrganization } from "@/lib/people/organization";
 import { createOrganization, listOrganizationsFor, removeMember, requireOrgRole, setMemberRole } from "@/lib/people/organizations";
 
 const tag = randomUUID().slice(0, 8);
@@ -115,6 +116,10 @@ beforeEach(async () => {
 
 describe("organizations and tenant isolation", () => {
   it("lists only the caller's organizations, home first, and hides others behind 404", async () => {
+    // Bob is on the deployment's team. Whether the home organization was created before or after
+    // his account depends on which test file ran first, so record his membership explicitly.
+    const home = await ensureHomeOrganization();
+    await db.organizationMember.upsert({ where: { organizationId_userId: { organizationId: home.id, userId: bob.id } }, update: {}, create: { organizationId: home.id, userId: bob.id, role: "member" } });
     const mine = await listOrganizationsFor(bob.id);
     expect(mine.map((o) => o.id)).toContain(orgId);
     expect(mine[0].kind).toBe("home");
@@ -318,6 +323,52 @@ describe("a proposal before the board", () => {
     expect(await db.boardBallot.count({ where: { proposalId: draft.id, memberUserId: bob.id } })).toBe(0);
     const notices = await db.boardMessage.findMany({ where: { proposalId: draft.id, kind: "notice" } });
     expect(notices.some((n) => /could not take part for bob: Its member can no longer run/.test(n.content))).toBe(true);
+  });
+
+  it("decides against the seats active when the vote closes, not when it opened", async () => {
+    // Alice proposes (her representative recuses), Bob's declines, Carol's approves: a tie, which declines.
+    // While Carol's representative votes, Bob gives up his seat, so his ballot no longer counts.
+    let vacated = false;
+    fakes.reply = (agent, kind) => (kind === "vote" ? vote(agent === AGENTS.b ? "decline" : "approve") : kind === "research" ? research() : statement());
+    fakes.pause = async (agent, kind) => {
+      if (kind === "vote" && agent === AGENTS.c && !vacated) { vacated = true; await vacateSeat({ organizationId: orgId, actorId: bob.id }); }
+    };
+    try {
+      const draft = await newProposal(alice);
+      await submitProposal(orgId, draft.id, alice.id);
+      const done = await settle(draft.id);
+      expect(vacated).toBe(true);
+      expect(done.status).toBe("approved");
+      expect(done.tally).toMatchObject({ approve: 1, decline: 0, seats: 2 });
+    } finally {
+      fakes.pause = null;
+      await appointRepresentative({ organizationId: orgId, actorId: bob.id, agentRef: `runtime:${AGENTS.b}` });
+    }
+  });
+
+  it("finishes a deliberation round interrupted by a pause instead of skipping who had not spoken", async () => {
+    let paused = false;
+    let draftId = "";
+    fakes.pause = async (agent, kind) => {
+      // Pause while Bob's representative is giving the first round's second statement.
+      if (kind === "statement" && agent === AGENTS.b && !paused) { paused = true; await actOnProposal(orgId, draftId, alice.id, { action: "pause" }); }
+    };
+    const draft = await newProposal(alice);
+    draftId = draft.id;
+    await submitProposal(orgId, draft.id, alice.id);
+    for (let i = 0; i < 200 && !paused; i++) await new Promise((r) => setTimeout(r, 20));
+    expect(paused).toBe(true);
+    await settle(draft.id, () => true); // the stopped run has let go
+    fakes.pause = null;
+    await actOnProposal(orgId, draft.id, alice.id, { action: "resume" });
+    expect((await settle(draft.id)).status).toBe("approved");
+
+    const statements = await db.boardMessage.findMany({ where: { proposalId: draft.id, kind: "statement", status: "done" }, select: { seatId: true, meta: true } });
+    const spokeIn = (round: number) => statements.filter((m) => (m.meta as { round?: number }).round === round).map((m) => m.seatId).sort();
+    const seated = (await db.boardSeat.findMany({ where: { organizationId: orgId, endedAt: null }, select: { id: true } })).map((s) => s.id).sort();
+    // Everyone spoke once in round 1 (no one skipped, no one repeated), then once in round 2.
+    expect(spokeIn(1)).toEqual(seated);
+    expect(spokeIn(2)).toEqual(seated);
   });
 
   it("stops at the turn budget and marks the proposal stalled", async () => {

@@ -217,11 +217,20 @@ async function runResearch(ctx: RunContext, seats: BoardSeat[]) {
 async function runDeliberation(ctx: RunContext, seats: BoardSeat[]): Promise<"voting" | "clarification" | null> {
   const { proposal, executionId, budget } = ctx;
   let round = (await db.boardProposal.findUniqueOrThrow({ where: { id: proposal.id }, select: { round: true } })).round;
-  while (round < budget.maxRounds) {
-    round++;
-    if (!(await advance(proposal.id, executionId, { round }))) return null;
-    const questions: Array<{ seatId: string; question: string }> = [];
+  // The round counter is saved when a round starts. If the run stopped part-way
+  // through it (a pause, a restart), finish that round for the representatives
+  // who had not spoken yet, rather than starting the next one and losing them.
+  let resume = round > 0 ? await roundProgress(proposal.id, round, seats) : null;
+  while (resume || round < budget.maxRounds) {
+    const questions: Array<{ seatId: string; question: string }> = resume ? [...resume.questions] : [];
+    const spoken = resume?.spoken ?? new Set<string>();
+    if (!resume) {
+      round++;
+      if (!(await advance(proposal.id, executionId, { round }))) return null;
+    }
+    resume = null;
     for (const seat of seats) {
+      if (spoken.has(seat.id)) continue;
       const turn = await agentTurn(ctx, seat, "statement", deliberationPrompt(representativeContext(ctx, seat, seats), ctx.brief, round, await publicTranscript(ctx)));
       if (!(await isLive(proposal.id, executionId))) return null;
       if (!turn) continue;
@@ -251,6 +260,46 @@ async function runDeliberation(ctx: RunContext, seats: BoardSeat[]): Promise<"vo
   return "voting";
 }
 
+/** When the current deliberation cycle began: its submission, reconsideration, or the owner's latest research request. */
+async function cycleStart(proposalId: string): Promise<Date | null> {
+  const start = await db.boardEvent.findFirst({
+    where: { proposalId, type: { in: ["proposal.submitted", "proposal.reconsidered", "owner.research_requested"] } },
+    orderBy: { createdAt: "desc" }, select: { createdAt: true },
+  });
+  return start?.createdAt ?? null;
+}
+
+/**
+ * Where an interrupted deliberation round stands: null when every seated
+ * representative has finished a statement in it (nothing to resume), otherwise
+ * who has spoken and the questions they raised that the board has not yet put
+ * to the proposer.
+ */
+async function roundProgress(proposalId: string, round: number, seats: BoardSeat[]) {
+  const since = await cycleStart(proposalId);
+  const rows = await db.boardMessage.findMany({
+    where: { proposalId, kind: "statement", status: "done", ...(since ? { createdAt: { gte: since } } : {}) },
+    orderBy: { createdAt: "asc" }, select: { seatId: true, meta: true, createdAt: true },
+  });
+  const inRound = rows.filter((r) => r.seatId && (r.meta as { round?: unknown } | null)?.round === round);
+  const spoken = new Set(inRound.map((r) => r.seatId!));
+  if (seats.every((s) => spoken.has(s.id))) return null;
+  // Questions already put to the proposer for this round are not asked twice.
+  const asked = inRound.length
+    ? await db.boardMessage.findFirst({ where: { proposalId, kind: "question", createdAt: { gte: inRound[0].createdAt } }, select: { id: true } })
+    : null;
+  const questions = asked ? [] : inRound.flatMap((r) => {
+    const list = (r.meta as { questions?: unknown } | null)?.questions;
+    return Array.isArray(list) ? list.filter((q): q is string => typeof q === "string").map((question) => ({ seatId: r.seatId!, question })) : [];
+  });
+  return { spoken, questions };
+}
+
+/** The representatives seated right now. Seats end when members vacate, are replaced, or leave. */
+async function activeSeats(organizationId: string): Promise<BoardSeat[]> {
+  return db.boardSeat.findMany({ where: { organizationId, endedAt: null }, orderBy: { appointedAt: "asc" } });
+}
+
 /** Which ballot round this deliberation cycle is on: one more than the revotes since it was last (re)submitted. */
 async function currentVotingRound(proposalId: string): Promise<number> {
   const start = await db.boardEvent.findFirst({
@@ -261,14 +310,22 @@ async function currentVotingRound(proposalId: string): Promise<number> {
   return revotes + 1;
 }
 
-async function runVoting(ctx: RunContext, seats: BoardSeat[]): Promise<boolean> {
+async function runVoting(ctx: RunContext, startingSeats: BoardSeat[]): Promise<boolean> {
   const { proposal, executionId } = ctx;
   const rule = parseVotingRule(proposal.votingRule);
+  let seats = startingSeats;
+  // Seats asked for a ballot in this voting round, whether or not one came back.
+  const asked = new Set<string>();
+  let askedInRound = 0;
   for (;;) {
     const votingRound = await currentVotingRound(proposal.id);
+    if (votingRound !== askedInRound) { asked.clear(); askedInRound = votingRound; }
     const voted = new Set((await db.boardBallot.findMany({ where: { proposalId: proposal.id, supersededAt: null }, select: { seatId: true } })).map((b) => b.seatId));
     for (const seat of seats) {
-      if (voted.has(seat.id)) continue;
+      if (voted.has(seat.id) || asked.has(seat.id)) continue;
+      asked.add(seat.id);
+      // A seat can end while others vote. Its member no longer has a say through it.
+      if (!(await db.boardSeat.count({ where: { id: seat.id, endedAt: null } }))) continue;
       const turn = await agentTurn(ctx, seat, "vote", votePrompt(representativeContext(ctx, seat, seats), ctx.brief, votingRound, await publicTranscript(ctx), ruleSummary(rule)));
       if (!(await isLive(proposal.id, executionId))) return false;
       if (!turn) continue;
@@ -295,6 +352,10 @@ async function runVoting(ctx: RunContext, seats: BoardSeat[]): Promise<boolean> 
       await finishMessage(turn.messageId, prose, { choice: ballot.choice, conflict: ballot.conflict, counted: !recused, votingRound });
     }
 
+    // Decide against the board as it stands now: ballots from seats that have
+    // since ended do not count, and a newly seated representative votes first.
+    seats = await activeSeats(proposal.organizationId);
+    if (seats.some((s) => !asked.has(s.id) && !voted.has(s.id))) continue;
     const ballots = await db.boardBallot.findMany({ where: { proposalId: proposal.id, supersededAt: null } });
     const seatIds = new Set(seats.map((s) => s.id));
     const inputs: BallotInput[] = ballots.filter((b) => seatIds.has(b.seatId)).map((b) => ({

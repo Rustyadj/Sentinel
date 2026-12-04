@@ -208,7 +208,10 @@ export async function actOnProposal(organizationId: string, proposalId: string, 
     case "pause": {
       if (!open) throw new BoardError("Only an open proposal can be paused.", 409);
       if (proposal.pausedAt) return;
-      await db.boardProposal.update({ where: { id: proposalId }, data: { pausedAt: new Date(), pausedById: actorId } });
+      // A new executionId retires the running run for good. Without it, the run would
+      // count as live again the moment resume clears pausedAt, before resume's own
+      // run takes over, and could act in between.
+      await db.boardProposal.update({ where: { id: proposalId }, data: { pausedAt: new Date(), pausedById: actorId, executionId: randomUUID() } });
       await db.boardMessage.updateMany({ where: { proposalId, status: "speaking" }, data: { status: "failed", error: "Paused by the owner", completedAt: new Date() } });
       await event("owner.paused");
       await notice("Paused by the owner.");
@@ -231,7 +234,8 @@ export async function actOnProposal(organizationId: string, proposalId: string, 
         await tx.boardResearchTask.createMany({ data: seats.map((seat) => ({ proposalId, seatId: seat.id, focus: "owner_request", question: act.question, requestedBy: actorId })) });
         // Ballots cast before new evidence arrived no longer stand.
         await tx.boardBallot.updateMany({ where: { proposalId, supersededAt: null }, data: { supersededAt: new Date(), activeKey: null } });
-        await tx.boardProposal.update({ where: { id: proposalId }, data: { status: "research", round: 0 } });
+        // Retire any running run (see "pause") so it cannot move the proposal on from where it was.
+        await tx.boardProposal.update({ where: { id: proposalId }, data: { status: "research", round: 0, executionId: randomUUID() } });
         await recordBoardEvent({ organizationId, proposalId, actorType: "user", actorUserId: actorId, type: "owner.research_requested", payload: { question: act.question, seats: seats.map((s) => s.id) } }, tx);
       });
       await notice(`The owner asked for more research: ${act.question}`);
@@ -276,6 +280,8 @@ export async function setBoardSuspended(organizationId: string, actorId: string,
     const rooms = await db.chatRoom.findMany({ where: { paused: false, project: { organizationId, boardProposalId: { not: null } } }, select: { id: true } });
     await db.$transaction([
       db.organization.update({ where: { id: organizationId }, data: { boardSuspendedAt: new Date(), boardSuspendedBy: actorId } }),
+      // Retire every running run (see "pause"): resuming the board starts fresh ones.
+      db.boardProposal.updateMany({ where: { organizationId, status: { in: [...RUNNING_STATUSES] } }, data: { executionId: randomUUID() } }),
       db.chatRoom.updateMany({ where: { id: { in: rooms.map((r) => r.id) } }, data: { paused: true } }),
       db.boardMessage.updateMany({ where: { organizationId, status: "speaking" }, data: { status: "failed", error: "The board was suspended", completedAt: new Date() } }),
     ]);

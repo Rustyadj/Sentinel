@@ -139,6 +139,20 @@ export function invitationAdmits(invitation: { email: string | null }, email: st
 }
 
 /**
+ * Whether accepting this invitation puts a new account on this deployment's
+ * team (accessScope "member", enrolled in the shared workspaces). Only an
+ * invitation to the home organization does. A project invitation, or one to
+ * an independent organization, admits a guest: they reach that project or
+ * organization and nothing else.
+ */
+export async function invitationJoinsTeam(invitation: { scope: string; organizationId: string | null } | null): Promise<boolean> {
+  if (!invitation) return true; // Admitted by the signup allowlist, not an invitation.
+  if (invitation.scope !== "organization") return false;
+  if (!invitation.organizationId) return true;
+  return invitation.organizationId === (await ensureHomeOrganization()).id;
+}
+
+/**
  * Grants what the invitation offers to an existing account and spends it.
  * The claim is a conditional update, so two requests racing on one link
  * cannot both win.
