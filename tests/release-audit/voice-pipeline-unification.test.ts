@@ -75,14 +75,19 @@ describe("voice uses the canonical text-chat learning and knowledge pipeline", (
     expect(response.status).toBe(200);
     expect(await response.text()).toContain("Unified voice response.");
 
-    await vi.waitFor(async () => {
-      expect(await db.experience.count({ where: { conversationId: room.id } })).toBe(1);
+    // Background capture persists the Experience before its evaluation.
+    const experience = await vi.waitFor(async () => {
+      const experiences = await db.experience.findMany({
+        where: { conversationId: room.id }, include: { outcome: true, evaluations: true },
+      });
+      expect(experiences).toHaveLength(1);
+      expect(experiences[0].evaluations).toHaveLength(1);
+      return experiences[0];
     }, { timeout: 5_000, interval: 50 });
 
-    const [messages, bridged, experience] = await Promise.all([
+    const [messages, bridged] = await Promise.all([
       db.message.findMany({ where: { chatRoomId: room.id }, orderBy: { createdAt: "asc" } }),
       db.knowledgeObject.findFirst({ where: { sourceType: "memory", sourceId: memory.id } }),
-      db.experience.findFirst({ where: { conversationId: room.id }, include: { outcome: true, evaluations: true } }),
     ]);
     expect(messages.map((message) => [message.role, message.content])).toEqual([
       ["user", userContent],
@@ -95,7 +100,6 @@ describe("voice uses the canonical text-chat learning and knowledge pipeline", (
       outcomeStatus: "success",
       outcome: { status: "success" },
     });
-    expect(experience?.knowledgeUsed).toContain(bridged?.id);
-    expect(experience?.evaluations).toHaveLength(1);
+    expect(experience.knowledgeUsed).toContain(bridged?.id);
   });
 });
