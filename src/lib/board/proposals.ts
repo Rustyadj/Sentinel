@@ -449,7 +449,7 @@ export async function getProposalDetail(organizationId: string, proposalId: stri
   const seat = new Map(seats.map((s) => [s.id, s]));
   const speaker = (seatId: string | null) => {
     const s = seatId ? seat.get(seatId) : null;
-    return s ? { seatId: s.id, agentName: agents.get(s.agentRef)?.name ?? s.agentRef, memberName: name.get(s.memberUserId) ?? "Member", memberUserId: s.memberUserId } : null;
+    return s ? { seatId: s.id, agentRef: s.agentRef, agentName: agents.get(s.agentRef)?.name ?? s.agentRef, memberName: name.get(s.memberUserId) ?? "Member", memberUserId: s.memberUserId } : null;
   };
 
   return {

@@ -37,13 +37,14 @@ export function RepresentativePanel({ org }: { org: OrgDetail }) {
   const end = useRef<HTMLDivElement | null>(null);
   const messages = thread.data?.messages ?? [];
   const busy = messages.some((m) => m.status === "speaking");
+  const lastLength = messages.at(-1)?.content.length;
 
   useEffect(() => {
     // Keep polling only while the agent is answering.
     // eslint-disable-next-line react-hooks/set-state-in-effect
     setSpeaking(busy);
     end.current?.scrollIntoView({ block: "nearest" });
-  }, [busy, messages.length, messages.at(-1)?.content.length]);
+  }, [busy, messages.length, lastLength]);
 
   async function send(event: React.FormEvent) {
     event.preventDefault();

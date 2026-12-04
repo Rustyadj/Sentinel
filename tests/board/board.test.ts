@@ -44,7 +44,7 @@ vi.mock("@/lib/orchestration/worktree-manager", () => ({ ensureTaskWorktree: asy
 
 import { db } from "@/lib/db";
 import { assignAgentOwner, authorizeAgentFor } from "@/lib/board/agents";
-import { actOnProposal, convertToProject, createProposal, decideCommitment, getProposalDetail, setBoardSuspended, submitProposal } from "@/lib/board/proposals";
+import { actOnProposal, convertToProject, createProposal, decideCommitment, getProposalDetail, offerCommitment, setBoardSuspended, submitProposal, updateDraft } from "@/lib/board/proposals";
 import { discardDraft, listPrivateMessages, raiseDraft, sendPrivateMessage } from "@/lib/board/representative";
 import { recoverIfStalled } from "@/lib/board/runner";
 import { appointRepresentative, listSeats } from "@/lib/board/seats";
@@ -348,6 +348,47 @@ describe("a proposal before the board", () => {
     await expectError(getProposalDetail(other.id, draft.id, outsider.id), 404);
     // A draft is the proposer's alone.
     await expectError(getProposalDetail(orgId, draft.id, bob.id), 404);
+  });
+});
+
+describe("what the proposal page and the private line may reach", () => {
+  it("keeps a member's private conversation from the owner, outsiders and the proposal record", async () => {
+    fakes.reply = (_agent, kind) => (kind === "private" ? "Understood, I will keep that between us." : "Noted.");
+    await sendPrivateMessage({ organizationId: orgId, memberUserId: bob.id, agentRef: `runtime:${AGENTS.b}`, content: "PRIVATE-BOB: I think Alice's idea is weak." });
+    let mine = await listPrivateMessages(orgId, bob.id);
+    for (let i = 0; i < 200 && mine.at(-1)?.status === "speaking"; i++) { await new Promise((r) => setTimeout(r, 20)); mine = await listPrivateMessages(orgId, bob.id); }
+    expect(mine.some((m) => m.content.includes("PRIVATE-BOB"))).toBe(true);
+
+    // Alice owns the organization and still sees none of it, even asking for Bob's agent by name.
+    expect((await listPrivateMessages(orgId, alice.id)).some((m) => m.content.includes("PRIVATE-BOB"))).toBe(false);
+    expect(await listPrivateMessages(orgId, alice.id, `runtime:${AGENTS.b}`)).toEqual([]);
+    await expectError(listPrivateMessages(orgId, outsider.id), 404);
+    // Nobody may talk to someone else's agent.
+    await expectError(sendPrivateMessage({ organizationId: orgId, memberUserId: alice.id, agentRef: `runtime:${AGENTS.b}`, content: "Hello" }), 403);
+
+    const draft = await newProposal(bob);
+    await submitProposal(orgId, draft.id, bob.id);
+    await settle(draft.id);
+    const detail = await getProposalDetail(orgId, draft.id, alice.id);
+    expect(JSON.stringify(detail)).not.toContain("PRIVATE-BOB");
+    expect(detail.messages.find((m) => m.authorType === "agent")?.author).toMatchObject({ agentRef: expect.stringMatching(/^runtime:/) });
+  });
+
+  it("lets only the proposer edit a draft, and members offer only their own help", async () => {
+    const draft = await newProposal(bob);
+    await expectError(updateDraft(orgId, draft.id, alice.id, { title: "Hijacked title" }), 403);
+    await expectError(updateDraft(orgId, draft.id, outsider.id, { title: "Hijacked title" }), 404);
+    await updateDraft(orgId, draft.id, bob.id, { title: "A better quoting tool" });
+    await submitProposal(orgId, draft.id, bob.id);
+    await settle(draft.id);
+
+    await expectError(offerCommitment(orgId, draft.id, carol.id, { description: "Lend Bob's agent", agentRef: `runtime:${AGENTS.b}` }), 403);
+    await expectError(offerCommitment(orgId, draft.id, outsider.id, { description: "Let me in" }), 404);
+    const offer = await offerCommitment(orgId, draft.id, carol.id, { description: "Review the UI", agentRef: `runtime:${AGENTS.c}` });
+    expect(offer).toMatchObject({ memberUserId: carol.id, status: "authorized", agentRef: `runtime:${AGENTS.c}` });
+    await expectError(decideCommitment(orgId, offer.id, bob.id, "withdrawn"), 403);
+    await decideCommitment(orgId, offer.id, carol.id, "withdrawn");
+    await expectError(actOnProposal(orgId, draft.id, carol.id, { action: "research", question: "Is this worth doing at all?" }), 403);
   });
 });
 
