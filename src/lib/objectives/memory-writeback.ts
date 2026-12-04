@@ -35,7 +35,7 @@ function containsSensitiveOutput(value: unknown): boolean {
 }
 
 /** Render only facts whose exact meaning is supported by the tool's checks. */
-function candidateFor(step: ObjectiveStep): { content: string } | { reason: string } | null {
+function candidateFor(step: ObjectiveStep): { content: string; duplicateGroupTag: string } | { reason: string } | null {
   if (!Object.hasOwn(evidenceChecks, step.toolKey)) return null;
   const checks = asRecord(step.verification).checks as unknown[];
   const names = new Set(checks.map((check) => asRecord(check).name));
@@ -45,16 +45,17 @@ function candidateFor(step: ObjectiveStep): { content: string } | { reason: stri
   if (typeof domain !== "string" || normalizeDomain(domain) !== domain || containsSecretShapedContent(domain)) {
     return { reason: "invalid_domain" };
   }
+  const duplicateGroupTag = `objective-fact:${step.toolKey}:${domain}`;
   if (step.toolKey === "domain.register") {
     if (typeof registrationId !== "string" || !registrationId.trim()) return { reason: "unsupported_evidence" };
-    return { content: `The registrar confirmed registration of the domain ${domain}.` };
+    return { content: `The registrar confirmed registration of the domain ${domain}.`, duplicateGroupTag };
   }
   if (!Array.isArray(mx) || !mx.length
     || !Array.isArray(spf) || !spf.some((record) => typeof record === "string" && record.startsWith("v=spf1"))
     || !Array.isArray(dmarc) || !dmarc.some((record) => typeof record === "string" && record.startsWith("v=DMARC1"))) {
     return { reason: "unsupported_evidence" };
   }
-  return { content: `DNS lookups verified that the domain ${domain} had published MX, SPF, DKIM, and DMARC records.` };
+  return { content: `DNS lookups verified that the domain ${domain} had published MX, SPF, DKIM, and DMARC records.`, duplicateGroupTag };
 }
 
 function event(objectiveId: string, type: string, message: string, stepKey?: string, data?: Prisma.InputJsonObject) {
@@ -167,7 +168,7 @@ async function processQueuedObjective(tx: Prisma.TransactionClient, id: string, 
         owner: objective.userId, workspaceId: objective.workspaceId, projectId: null,
         source, idempotencyKey: source, scope: "workspace", speaker: "tool", content: candidate.content,
         eventTime: step.completedAt ?? objective.completedAt,
-        tags: ["objective-writeback"],
+        tags: ["objective-writeback"], duplicateGroupTag: candidate.duplicateGroupTag,
         // Reconsolidation compares owner and scope without workspaceId.
         skipReconsolidation: true,
       }, tx);

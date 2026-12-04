@@ -43,6 +43,8 @@ export interface RememberInput {
   expiresAt?: Date | null;
   workspaceId?: string | null;
   tags?: string[];
+  /** Stored as a tag. When supplied, compare novelty only within this group. */
+  duplicateGroupTag?: string;
   /** When the described event happened, for episodic ordering. */
   eventTime?: Date | null;
   /** Sources that can be queried on demand; the gate declines to duplicate them. */
@@ -143,6 +145,7 @@ async function persistObservation(
       projectId,
       ...(scope === "workspace" ? { workspaceId } : {}),
       ...(scope === "bot" ? { botId } : {}),
+      ...(input.duplicateGroupTag ? { tags: { has: input.duplicateGroupTag } } : {}),
       archived: false,
       validTo: null,
       // A memory past its retention deadline is gone: it must not make the same fact look like a duplicate.
@@ -172,7 +175,9 @@ async function persistObservation(
         scope,
         owner: input.owner,
         content: input.content.replace(/\s+/g, " ").trim(),
-        tags: input.tags ?? [],
+        tags: input.duplicateGroupTag
+          ? [...new Set([...(input.tags ?? []), input.duplicateGroupTag])]
+          : input.tags ?? [],
         source: input.source ?? "ingestion",
         projectId,
         workspaceId,

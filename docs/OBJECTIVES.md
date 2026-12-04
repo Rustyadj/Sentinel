@@ -143,9 +143,10 @@ Memory rows, ingestion decisions, and objective outcome events commit in one
 transaction. A worker exit, database disconnect, or failed write before commit
 rolls back the whole attempt's writes and releases the lock. If commit succeeds
 before the worker receives acknowledgment, the next worker sees the committed
-outcome and skips the finished write-back. Different objectives
-with similar facts still pass through the gate's recent comparison window.
-Permission denials and gate rejections settle their candidates.
+outcome and skips the finished write-back. For facts from other objectives,
+the gate compares prior observations of the same fact type and normalized
+domain within its recent comparison window. Permission denials and gate
+rejections settle their candidates.
 
 Write-back failures leave the objective completed. The worker records a
 sanitized failure and retries on a later tick, at least one minute after the

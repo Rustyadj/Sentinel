@@ -132,6 +132,24 @@ describe("verified objective memory through the worker and ingestion pipeline", 
     })).toMatchObject({ accepted: false });
   });
 
+  it("keeps facts for distinct domains and rejects repeated facts for the same domain", async () => {
+    const { objective: first } = await seed({ domain: "a.test", dns: true });
+    const { objective: second } = await seed({ domain: "b.test", dns: true });
+    const { objective: repeated } = await seed({ domain: "a.test", dns: true });
+    for (const { id } of [first, second, repeated]) {
+      await advanceObjective(id, deps);
+      await processObjectiveMemory(10);
+    }
+
+    expect(await memories(first.id)).toHaveLength(2);
+    expect(await memories(second.id)).toEqual(expect.arrayContaining([
+      expect.objectContaining({ tags: expect.arrayContaining(["objective-fact:domain.register:b.test"]) }),
+      expect.objectContaining({ tags: expect.arrayContaining(["objective-fact:dns.verify_email:b.test"]) }),
+    ]));
+    expect(await memories(repeated.id)).toHaveLength(0);
+    expect((await events(repeated.id)).filter(({ type }) => type === "memory.rejected")).toHaveLength(2);
+  });
+
   it("keeps the same verified fact independent across workspaces owned by one user", async () => {
     const { objective: first, domain } = await seed();
     const { objective: second } = await seed({ domain, workspaceId: otherWorkspaceId });
