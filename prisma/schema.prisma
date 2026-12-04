@@ -64,6 +64,10 @@ model Project {
   userId      String
   workspaceId String?
   teamId      String?
+  /// The organization this project is shared within, if any.
+  organizationId  String?
+  /// The board proposal whose approval created or linked this project.
+  boardProposalId String?
   agents      String[]
   tags        String[]
   createdAt   DateTime @default(now())
@@ -90,6 +94,7 @@ model Project {
 
   @@index([workspaceId])
   @@index([teamId])
+  @@index([organizationId])
   @@map("projects")
 }
 
@@ -991,6 +996,9 @@ model Document {
 model OrgChart {
   id          String   @id @default(cuid())
   workspaceId String?
+  /// Set for an organization's chart. Its nodes hold layout only (positions
+  /// keyed by entity); who belongs where is read from the database.
+  organizationId String? @unique
   name        String   @default("Main")
   nodes       Json
   edges       Json
@@ -1160,10 +1168,29 @@ model Organization {
   createdAt   DateTime @default(now())
   updatedAt   DateTime @updatedAt
 
+  /// URL-safe handle, unique across the deployment. Null for the legacy home
+  /// organization until someone names it.
+  slug             String?   @unique
+  /// "home" for the deployment's original organization (whose membership
+  /// grants shared-workspace access); "independent" for every organization
+  /// created since, whose membership grants nothing outside the organization.
+  kind             String    @default("independent")
+  /// While set, no board deliberation in this organization executes.
+  boardSuspendedAt DateTime?
+  boardSuspendedBy String?
+
   departments Department[]
   workspaces  Workspace[]
   members     OrganizationMember[]
   invitations Invitation[]
+  agents          OrganizationAgent[]
+  boardSeats      BoardSeat[]
+  boardProposals  BoardProposal[]
+  boardMessages   BoardMessage[]
+  boardEvents     BoardEvent[]
+  repMessages     RepresentativeMessage[]
+  unitMembers     OrganizationUnitMember[]
+  relations       OrganizationRelation[]
 
   @@map("neural_organizations")
 }
@@ -1293,10 +1320,13 @@ model Department {
   leadUserId         String?
   createdAt          DateTime @default(now())
   updatedAt          DateTime @updatedAt
+  /// department | team. A team is a department-shaped unit, usually nested.
+  kind               String   @default("department")
 
   organization Organization @relation(fields: [organizationId], references: [id], onDelete: Cascade)
   parent       Department?  @relation("DepartmentHierarchy", fields: [parentDepartmentId], references: [id])
   children     Department[] @relation("DepartmentHierarchy")
+  members      OrganizationUnitMember[]
 
   @@index([organizationId])
   @@map("neural_departments")
@@ -3939,4 +3969,325 @@ model PromptComposition {
 
   @@index([agentId, lastUsedAt])
   @@map("prompt_compositions")
+}
+
+// =====================================================================
+// Organizations, the member-appointed AI board, and collaboration.
+// src/lib/people/** and src/lib/board/** own these tables; see
+// docs/ORGANIZATIONS.md. Everything below is additive.
+
+/// Who an agent answers to. An agent reference is "runtime:<agentId>" for a
+/// Sentinel runtime agent or "bot:<botId>" for a workspace bot. Recorded by
+/// someone who controls the agent (its runtime's configurator, its bot's
+/// creator), never inferred from a label.
+model AgentOwnership {
+  id           String   @id @default(cuid())
+  agentRef     String   @unique
+  ownerUserId  String
+  assignedById String
+  createdAt    DateTime @default(now())
+  updatedAt    DateTime @updatedAt
+
+  @@index([ownerUserId])
+  @@map("agent_ownerships")
+}
+
+/// An agent made visible inside one organization: a member's personal agent
+/// they chose to share, or an agent the organization itself operates. Being
+/// listed here shows the agent on the chart; it grants nobody the right to run it.
+model OrganizationAgent {
+  id             String    @id @default(cuid())
+  organizationId String
+  agentRef       String
+  /// personal (shared by its owner) | organizational
+  kind           String    @default("personal")
+  ownerUserId    String?
+  addedById      String
+  createdAt      DateTime  @default(now())
+  revokedAt      DateTime?
+  /// "<organizationId>:<agentRef>" while listed, null once revoked.
+  activeKey      String?   @unique
+
+  organization Organization @relation(fields: [organizationId], references: [id], onDelete: Cascade)
+
+  @@index([organizationId])
+  @@map("organization_agents")
+}
+
+/// One member's appointed representative on one organization's board. A
+/// replacement ends the old row and opens a new one, so history stays.
+model BoardSeat {
+  id             String    @id @default(cuid())
+  organizationId String
+  memberUserId   String
+  agentRef       String
+  appointedById  String
+  appointedAt    DateTime  @default(now())
+  endedAt        DateTime?
+  endedReason    String?
+  /// Private standing guidance from the member. Shapes the agent's advocacy;
+  /// never posted to the boardroom.
+  mandate        String    @default("")
+  /// "<organizationId>:<memberUserId>" while active: one seat per member.
+  memberKey      String?   @unique
+  /// "<organizationId>:<agentRef>" while active: one member per agent.
+  agentKey       String?   @unique
+
+  organization Organization    @relation(fields: [organizationId], references: [id], onDelete: Cascade)
+  messages     BoardMessage[]
+  ballots      BoardBallot[]
+  research     BoardResearchTask[]
+
+  @@index([organizationId, endedAt])
+  @@index([memberUserId])
+  @@map("board_seats")
+}
+
+/// A request for organizational help, from draft to decision.
+model BoardProposal {
+  id                  String    @id @default(cuid())
+  organizationId      String
+  proposerUserId      String
+  /// software | construction | business | marketing | research | expertise |
+  /// agent_collaboration | equipment | financial | other
+  requestType         String
+  title               String
+  summary             String
+  requestedAssistance String
+  /// [{ label, detail }] supplied by the proposer.
+  evidence            Json      @default("[]")
+  /// draft | submitted | research | clarification | deliberation | voting |
+  /// approved | declined | cancelled | stalled
+  status              String    @default("draft")
+  /// The rules this proposal is decided under, frozen at submission.
+  votingRule          Json      @default("{}")
+  /// { maxAgentTurns, turnTimeoutMs, maxRounds, maxClarifications, maxRecoveries }
+  budget              Json      @default("{}")
+  turnsUsed           Int       @default(0)
+  round               Int       @default(0)
+  clarifications      Int       @default(0)
+  recoveries          Int       @default(0)
+  /// Bumped on every claim: a runner whose id no longer matches stops.
+  executionId         String    @default(uuid())
+  lastActivityAt      DateTime  @default(now())
+  pausedAt            DateTime?
+  pausedById          String?
+  /// approved | declined | no_quorum | vetoed | overridden | cancelled
+  outcome             String?
+  outcomeSummary      String?
+  /// { approve, decline, abstain, recused, counted, seats, quorum, quorumMet }
+  tally               Json?
+  decidedAt           DateTime?
+  error               String?
+  projectId           String?
+  submittedAt         DateTime?
+  createdAt           DateTime  @default(now())
+  updatedAt           DateTime  @updatedAt
+
+  organization Organization        @relation(fields: [organizationId], references: [id], onDelete: Cascade)
+  messages     BoardMessage[]
+  research     BoardResearchTask[]
+  ballots      BoardBallot[]
+  commitments  BoardCommitment[]
+
+  @@index([organizationId, status])
+  @@index([proposerUserId])
+  @@map("board_proposals")
+}
+
+/// The AI-only boardroom transcript. Every row is authored by a seated agent
+/// (seatId) through a real execution, or by the system (outcomes, notices).
+/// No code path writes a row with a human author.
+model BoardMessage {
+  id             String    @id @default(cuid())
+  organizationId String
+  proposalId     String?
+  sequence       Int
+  /// agent | system
+  authorType     String
+  seatId         String?
+  agentRef       String?
+  /// intake | research | statement | question | answer | challenge |
+  /// alternative | vote | outcome | notice | raised
+  kind           String
+  content        String    @default("")
+  /// Parsed structure: stance, challenges, questions, sources, offers.
+  meta           Json      @default("{}")
+  /// speaking | done | failed
+  status         String    @default("done")
+  error          String?
+  createdAt      DateTime  @default(now())
+  completedAt    DateTime?
+
+  organization Organization   @relation(fields: [organizationId], references: [id], onDelete: Cascade)
+  proposal     BoardProposal? @relation(fields: [proposalId], references: [id], onDelete: Cascade)
+  seat         BoardSeat?     @relation(fields: [seatId], references: [id], onDelete: SetNull)
+
+  @@unique([organizationId, sequence])
+  @@index([proposalId, sequence])
+  @@map("board_messages")
+}
+
+/// Independent research one representative was assigned.
+model BoardResearchTask {
+  id          String    @id @default(cuid())
+  proposalId  String
+  seatId      String
+  /// feasibility | cost | risk | benefit | resources | owner_request
+  focus       String
+  question    String
+  /// pending | running | done | failed
+  status      String    @default("pending")
+  findings    String?
+  /// Sources exactly as the agent reported them; Sentinel adds none.
+  sources     Json      @default("[]")
+  unverified  Boolean   @default(false)
+  requestedBy String?
+  attempts    Int       @default(0)
+  error       String?
+  createdAt   DateTime  @default(now())
+  completedAt DateTime?
+
+  proposal BoardProposal @relation(fields: [proposalId], references: [id], onDelete: Cascade)
+  seat     BoardSeat     @relation(fields: [seatId], references: [id], onDelete: Cascade)
+
+  @@index([proposalId, status])
+  @@map("board_research_tasks")
+}
+
+/// One ballot. Ballots are never edited: a changed vote is a new row and the
+/// old one is marked superseded.
+model BoardBallot {
+  id                 String    @id @default(cuid())
+  proposalId         String
+  seatId             String
+  memberUserId       String
+  agentRef           String
+  /// approve | decline | abstain
+  choice             String
+  rationale          String
+  evidence           Json      @default("[]")
+  conflictOfInterest Boolean   @default(false)
+  conflictNote       String?
+  /// Counted toward the outcome. False when recused for a conflict.
+  counted            Boolean   @default(true)
+  votingRound        Int       @default(1)
+  castAt             DateTime  @default(now())
+  supersededAt       DateTime?
+  /// "<proposalId>:<seatId>" while current: one live ballot per seat.
+  activeKey          String?   @unique
+
+  proposal BoardProposal @relation(fields: [proposalId], references: [id], onDelete: Cascade)
+  seat     BoardSeat     @relation(fields: [seatId], references: [id], onDelete: Cascade)
+
+  @@index([proposalId])
+  @@map("board_ballots")
+}
+
+/// Assistance a representative offered during deliberation, which only its
+/// member can authorize. Board approval never authorizes it on their behalf.
+model BoardCommitment {
+  id           String    @id @default(cuid())
+  proposalId   String
+  memberUserId String
+  seatId       String?
+  /// The agent offered as a project participant, if any.
+  agentRef     String?
+  description  String
+  /// offered | authorized | declined | withdrawn
+  status       String    @default("offered")
+  decidedAt    DateTime?
+  createdAt    DateTime  @default(now())
+
+  proposal BoardProposal @relation(fields: [proposalId], references: [id], onDelete: Cascade)
+
+  @@index([proposalId])
+  @@index([memberUserId])
+  @@map("board_commitments")
+}
+
+/// Durable audit trail for every board action and owner intervention.
+model BoardEvent {
+  id             String   @id @default(cuid())
+  organizationId String
+  proposalId     String?
+  /// user | agent | system
+  actorType      String
+  actorUserId    String?
+  seatId         String?
+  type           String
+  payload        Json     @default("{}")
+  createdAt      DateTime @default(now())
+
+  organization Organization @relation(fields: [organizationId], references: [id], onDelete: Cascade)
+
+  @@index([organizationId, createdAt])
+  @@index([proposalId, createdAt])
+  @@map("board_events")
+}
+
+/// A member's private conversation with one of their own agents, in the
+/// context of one organization. Only that member can read it, and nothing in
+/// it reaches the boardroom unless the member approves an agent-written draft.
+model RepresentativeMessage {
+  id             String    @id @default(cuid())
+  organizationId String
+  memberUserId   String
+  agentRef       String
+  /// member | agent
+  role           String
+  content        String    @default("")
+  /// speaking | done | failed
+  status         String    @default("done")
+  error          String?
+  /// An agent-written boardroom message or proposal, awaiting the member.
+  /// { type: "message" | "proposal" | "answer", text, title?, requestType?, proposalId? }
+  draft          Json?
+  /// proposed | raised | discarded
+  draftStatus    String?
+  createdAt      DateTime  @default(now())
+  completedAt    DateTime?
+
+  organization Organization @relation(fields: [organizationId], references: [id], onDelete: Cascade)
+
+  @@index([organizationId, memberUserId, createdAt])
+  @@map("representative_messages")
+}
+
+/// A person or agent placed in a department or team.
+model OrganizationUnitMember {
+  id             String   @id @default(cuid())
+  organizationId String
+  departmentId   String
+  /// user | agent
+  memberType     String
+  memberRef      String
+  title          String?
+  createdAt      DateTime @default(now())
+
+  organization Organization @relation(fields: [organizationId], references: [id], onDelete: Cascade)
+  department   Department   @relation(fields: [departmentId], references: [id], onDelete: Cascade)
+
+  @@unique([departmentId, memberType, memberRef])
+  @@index([organizationId])
+  @@map("organization_unit_members")
+}
+
+/// A drawn relationship between two chart entities. Entities are "user:<id>",
+/// "agent:<ref>", "unit:<departmentId>" or "project:<id>"; both ends must
+/// belong to the organization.
+model OrganizationRelation {
+  id             String   @id @default(cuid())
+  organizationId String
+  fromEntity     String
+  toEntity       String
+  /// reports_to | collaborates_with | assigned_to
+  kind           String
+  createdById    String
+  createdAt      DateTime @default(now())
+
+  organization Organization @relation(fields: [organizationId], references: [id], onDelete: Cascade)
+
+  @@unique([organizationId, fromEntity, toEntity, kind])
+  @@map("organization_relations")
 }

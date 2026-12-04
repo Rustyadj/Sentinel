@@ -18,8 +18,11 @@ const PRIVATE_WORKSPACE_SLUGS = ["personal"];
  * no role assignment is created here.
  */
 export async function ensureHomeOrganization() {
-  const existing = await db.organization.findFirst({ orderBy: { createdAt: "asc" } });
-  if (existing) return existing;
+  const home = await db.organization.findFirst({ where: { kind: "home" }, orderBy: { createdAt: "asc" } });
+  if (home) return home;
+  // A database migrated before organizations had kinds: its oldest one is the home organization.
+  const legacy = await db.organization.findFirst({ orderBy: { createdAt: "asc" } });
+  if (legacy) return markHome(legacy.id);
 
   const anchor = await db.workspace.findFirst({ where: { slug: "organization" }, select: { ownerId: true } });
   const owner = anchor
@@ -31,10 +34,10 @@ export async function ensureHomeOrganization() {
     // Two first requests can race here; the lock makes the second one find the row.
     await tx.$executeRaw`SELECT pg_advisory_xact_lock(hashtext('sentinel:home-organization'))`;
     const raced = await tx.organization.findFirst({ orderBy: { createdAt: "asc" } });
-    if (raced) return raced;
+    if (raced) return raced.kind === "home" ? raced : tx.organization.update({ where: { id: raced.id }, data: { kind: "home" } });
 
     const org = await tx.organization.create({
-      data: { name: owner.name ? `${owner.name}'s team` : "Sentinel team", ownerId: owner.id },
+      data: { name: owner.name ? `${owner.name}'s team` : "Sentinel team", ownerId: owner.id, kind: "home" },
     });
     const others = await tx.user.findMany({ where: { id: { not: owner.id }, accessScope: "member" }, select: { id: true } });
     await tx.organizationMember.createMany({
@@ -48,6 +51,14 @@ export async function ensureHomeOrganization() {
       data: { organizationId: org.id },
     });
     return org;
+  });
+}
+
+async function markHome(organizationId: string) {
+  return db.$transaction(async (tx) => {
+    await tx.$executeRaw`SELECT pg_advisory_xact_lock(hashtext('sentinel:home-organization'))`;
+    const home = await tx.organization.findFirst({ where: { kind: "home" }, orderBy: { createdAt: "asc" } });
+    return home ?? tx.organization.update({ where: { id: organizationId }, data: { kind: "home" } });
   });
 }
 
