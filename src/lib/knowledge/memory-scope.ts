@@ -108,7 +108,7 @@ export async function assertWritableMemoryScope(input: {
   scope: string;
   workspaceId?: string | null;
   projectId?: string | null;
-}): Promise<void> {
+}, client: Pick<typeof db, "project" | "projectMember" | "workspace" | "roleAssignment"> = db): Promise<void> {
   const { userId, scope, workspaceId, projectId } = input;
 
   if (scope === "workspace" && !workspaceId) {
@@ -119,7 +119,7 @@ export async function assertWritableMemoryScope(input: {
   }
 
   if (projectId && workspaceId) {
-    const project = await db.project.findUnique({ where: { id: projectId }, select: { workspaceId: true } });
+    const project = await client.project.findUnique({ where: { id: projectId }, select: { workspaceId: true } });
     if (!project) throw new MemoryScopeError("Project not found.", "project_not_found");
     if (project.workspaceId !== workspaceId) {
       throw new MemoryScopeError(
@@ -137,13 +137,13 @@ export async function assertWritableMemoryScope(input: {
   // named a project but no workspace returned early below, so any caller of
   // remember() could place memory in a project it is not a member of.
   if (projectId) {
-    const { allowed, project } = await userHasProjectPermission(userId, projectId, PROJECT_MEMORY_WRITE_PERMISSION);
+    const { allowed, project } = await userHasProjectPermission(userId, projectId, PROJECT_MEMORY_WRITE_PERMISSION, client);
     if (!project) throw new MemoryScopeError("Project not found.", "project_not_found");
     if (!allowed) throw new MemoryScopeError("Not authorised to write memory in that project.", "forbidden");
   }
 
   if (!workspaceId) return;
-  if (!(await userHasWorkspacePermission(userId, workspaceId, MEMORY_WRITE_PERMISSION))) {
+  if (!(await userHasWorkspacePermission(userId, workspaceId, MEMORY_WRITE_PERMISSION, client))) {
     throw new MemoryScopeError("Not authorised to write memory in that workspace.", "forbidden");
   }
 }

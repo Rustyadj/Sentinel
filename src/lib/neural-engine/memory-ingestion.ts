@@ -19,6 +19,8 @@
 // is linked to what it corrects at the moment it is stored rather than by a
 // sweep that may not run for hours.
 
+import { createHash } from "node:crypto";
+import type { Prisma } from "@prisma/client";
 import { db } from "@/lib/db";
 import { notExpired } from "@/lib/learning/memory-governance";
 import { classifyForIngestion, type IngestionVerdict, memoryTypeForLane } from "./ingestion-gate";
@@ -28,6 +30,8 @@ import { memoryWriter } from "./memory-write";
 
 export interface RememberInput {
   content: string;
+  /** Stable event identity. Within this owner and placement, the first committed result wins. */
+  idempotencyKey?: string;
   owner: string;
   speaker?: string;
   source?: string;
@@ -66,19 +70,73 @@ const DUPLICATE_WINDOW = 200;
  * is a result, not an error: the caller asked whether this should be
  * remembered and got an answer, with the reasons attached.
  */
-export async function remember(input: RememberInput): Promise<RememberResult> {
+export function remember(input: RememberInput): Promise<RememberResult>;
+/** Compose observed-only ingestion with a caller's Read Committed transaction. */
+export function remember(
+  input: RememberInput & { skipReconsolidation: true },
+  tx: Prisma.TransactionClient,
+): Promise<RememberResult>;
+export async function remember(input: RememberInput, tx?: Prisma.TransactionClient): Promise<RememberResult> {
+  if (tx) return (await persistObservation(input, tx)).result;
+
+  const { result, replayed } = await db.$transaction(
+    (client) => persistObservation(input, client),
+    { isolationLevel: "ReadCommitted" },
+  );
+
+  // Reconsolidation retains its best-effort behavior after the memory commits.
+  if (!replayed && result.memoryId && !input.skipReconsolidation) {
+    await reconsolidateMemory(result.memoryId, {
+      mode: input.reconsolidationMode ?? defaultMode(),
+      origin: "ingestion",
+    }).catch(() => null);
+  }
+
+  return result;
+}
+
+async function persistObservation(
+  input: RememberInput,
+  tx: Prisma.TransactionClient,
+): Promise<{ result: RememberResult; replayed: boolean }> {
   const scope = input.scope ?? (input.projectId ? "project" : "user");
   const workspaceId = input.workspaceId ?? null;
   const projectId = input.projectId ?? null;
   const botId = input.botId ?? null;
   if (scope === "bot" && !botId) throw new Error("A bot-scoped memory must name its bot.");
 
-  // Authorization first. Running the gate before this would let a caller probe
-  // another tenant's corpus through duplicate detection: "was this rejected as
-  // a duplicate?" is a read of memory they cannot see.
-  await assertWritableMemoryScope({ userId: input.owner, scope, workspaceId, projectId });
+  const idempotencyKey = input.idempotencyKey === undefined ? undefined : createHash("sha256")
+    .update(JSON.stringify([input.owner, scope, workspaceId, projectId, botId, input.idempotencyKey]))
+    .digest("hex");
+  if (idempotencyKey) {
+    // The lock and writes share a connection. A disconnect rolls back the
+    // memory and decision together before another transaction can take over.
+    await tx.$executeRaw`SELECT pg_advisory_xact_lock(hashtextextended(${`memory-ingestion:${idempotencyKey}`}, 0))`;
+  }
 
-  const existing = await db.memory.findMany({
+  // Check permission after waiting for the lock and before exposing a saved
+  // receipt or consulting the corpus. Replay also requires current access.
+  await assertWritableMemoryScope({ userId: input.owner, scope, workspaceId, projectId }, tx);
+
+  if (idempotencyKey) {
+    const receipt = await tx.memoryIngestionDecision.findUnique({
+      where: { idempotencyKey },
+      select: { id: true, accepted: true, memoryId: true, idempotencyVerdict: true },
+    });
+    if (receipt) {
+      return {
+        result: {
+          accepted: receipt.accepted,
+          memoryId: receipt.memoryId,
+          verdict: receipt.idempotencyVerdict as unknown as IngestionVerdict,
+          decisionId: receipt.id,
+        },
+        replayed: true,
+      };
+    }
+  }
+
+  const existing = await tx.memory.findMany({
     where: {
       owner: input.owner,
       scope,
@@ -108,7 +166,7 @@ export async function remember(input: RememberInput): Promise<RememberResult> {
 
   let memoryId: string | null = null;
   if (accepted && verdict.lane) {
-    const memory = await memoryWriter("ingestion").create({
+    const memory = await memoryWriter("ingestion", tx).create({
       data: {
         type: memoryTypeForLane(verdict.lane),
         scope,
@@ -139,8 +197,10 @@ export async function remember(input: RememberInput): Promise<RememberResult> {
     memoryId = memory.id;
   }
 
-  const decision = await db.memoryIngestionDecision.create({
+  const decision = await tx.memoryIngestionDecision.create({
     data: {
+      idempotencyKey,
+      idempotencyVerdict: idempotencyKey ? { ...verdict, signals: { ...verdict.signals } } : undefined,
       decision: verdict.decision,
       lane: verdict.lane,
       accepted,
@@ -162,17 +222,7 @@ export async function remember(input: RememberInput): Promise<RememberResult> {
     select: { id: true },
   });
 
-  // A correction is linked to what it corrects when it is stored, not when a
-  // sweep next runs. Shadow by default, so this records the judgement without
-  // acting on it unless configured otherwise.
-  if (memoryId && !input.skipReconsolidation) {
-    await reconsolidateMemory(memoryId, {
-      mode: input.reconsolidationMode ?? defaultMode(),
-      origin: "ingestion",
-    }).catch(() => null);
-  }
-
-  return { accepted, memoryId, verdict, decisionId: decision.id };
+  return { result: { accepted, memoryId, verdict, decisionId: decision.id }, replayed: false };
 }
 
 /**

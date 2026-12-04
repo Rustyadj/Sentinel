@@ -9,6 +9,7 @@ import { afterAll, beforeEach, describe, expect, it } from "vitest";
 import { db } from "@/lib/db";
 import { remember, recentIngestionDecisions } from "@/lib/neural-engine/memory-ingestion";
 import { MemoryScopeError } from "@/lib/knowledge/memory-scope";
+import { deleteUserMemory } from "@/lib/neural-engine/memory-write";
 
 const OWNER = "gate-user";
 const OTHER = "gate-other";
@@ -98,6 +99,53 @@ describe("what is rejected", () => {
     const rejected = await recentIngestionDecisions({ owner: OWNER, accepted: false });
     expect(rejected.length).toBeGreaterThan(0);
     for (const decision of rejected) expect(decision.memoryId).toBeNull();
+  });
+});
+
+describe("idempotent delivery", () => {
+  it("returns one committed memory and decision to concurrent callers", async () => {
+    const content = "The Sentinel API gateway is deployed behind Traefik on port 3000.";
+    const results = await Promise.all(Array.from({ length: 8 }, () => offer(content, { idempotencyKey: "event-1" })));
+    expect(results[0]).toMatchObject({ accepted: true, memoryId: expect.any(String) });
+    expect(results).toEqual(results.map(() => results[0]));
+    expect(await db.memory.count({ where: { owner: OWNER } })).toBe(1);
+    expect(await db.memoryIngestionDecision.count({ where: { owner: OWNER } })).toBe(1);
+  });
+
+  it("replays a rejected decision even when a later submission would pass the gate", async () => {
+    const key = { idempotencyKey: "event-rejected" };
+    const result = await offer("ok thanks", key);
+    expect(result.accepted).toBe(false);
+    expect(await offer("The Sentinel API gateway is deployed behind Traefik on port 3000.", key)).toEqual(result);
+    expect(await db.memory.count({ where: { owner: OWNER } })).toBe(0);
+    expect(await db.memoryIngestionDecision.count({ where: { owner: OWNER } })).toBe(1);
+  });
+
+  it("does not recreate a deleted memory when a committed receipt is replayed", async () => {
+    const content = "The Sentinel API gateway is deployed behind Traefik on port 3000.";
+    const key = { idempotencyKey: "event-deleted" };
+    const result = await offer(content, key);
+    expect(result.memoryId).toEqual(expect.any(String));
+    await deleteUserMemory(OWNER, result.memoryId!);
+    expect(await offer(content, key)).toEqual({ ...result, memoryId: null });
+    expect(await db.memory.count({ where: { owner: OWNER } })).toBe(0);
+  });
+
+  it("isolates the same key by caller and placement and checks permission on replay", async () => {
+    const input = {
+      content: "The Sentinel API gateway is deployed behind Traefik on port 3000.",
+      idempotencyKey: "shared-key", scope: "workspace", workspaceId: WORKSPACE,
+      owner: OWNER, speaker: "tool", skipReconsolidation: true,
+    } as const;
+    const workspaceReceipt = await remember(input);
+    const personalReceipt = await remember({ ...input, scope: "user", workspaceId: null });
+    expect(personalReceipt.decisionId).not.toBe(workspaceReceipt.decisionId);
+    await expect(remember({ ...input, owner: OTHER })).rejects.toThrow(MemoryScopeError);
+    await db.workspace.update({ where: { id: WORKSPACE }, data: { ownerId: OTHER } });
+    await expect(remember(input)).rejects.toThrow(MemoryScopeError);
+    const otherReceipt = await remember({ ...input, owner: OTHER });
+    expect(otherReceipt).toMatchObject({ accepted: true });
+    expect(otherReceipt.decisionId).not.toBe(workspaceReceipt.decisionId);
   });
 });
 

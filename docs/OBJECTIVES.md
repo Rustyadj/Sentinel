@@ -14,14 +14,13 @@ Sentinel's autonomous execution engine (ADR-010). Code: `src/lib/objectives/`.
 | Website and marketing copy | **Real** when a runtime is ready: delegated through `createOrchestrationRun`; output verified |
 | Registrar, email provider, DNS host, hosting, analytics, CRM | **No adapter.** Steps block with a connection request |
 | Dashboard | `/objectives` |
-| Memory write-back | Not yet |
+| Memory write-back | Verified registrar and email DNS facts through governed ingestion |
 
 ## Turning it on
 
-`SENTINEL_OBJECTIVES=on` on **both** `app` (API accepts objectives) and
-`orchestration-worker` (the ticker advances them). Unset or any other value is
-the global kill switch: nothing advances. `SENTINEL_OBJECTIVES_TICK_MS`
-(default 10000) sets the tick.
+`SENTINEL_OBJECTIVES=on` in the release environment enables objectives in
+both `app` and `orchestration-worker`. Compose defaults to `off`. The worker's
+`SENTINEL_OBJECTIVES_TICK_MS` defaults to 10000.
 
 Migration `20261119120000_objectives` adds three tables (additive only).
 
@@ -101,9 +100,63 @@ Implement `IntegrationAdapter` (`integrations.ts`) for one kind, with
 already describe the payloads and the verification each kind must satisfy.
 Test it against the provider's sandbox before claiming it works.
 
+## Verified memory write-back
+
+The status update that marks an objective completed records a `memory.queued`
+event in the same transaction. Completion requires a nonempty plan with every
+step completed and every recorded verification check passing. The objective
+worker processes queued completions after the execution pass. Write-back
+requires `SENTINEL_OBJECTIVES=on` and starts with objectives completed after
+this feature is enabled.
+
+The allowlist covers registrar-confirmed domain registration and MX, SPF,
+DKIM and DMARC publication verified by DNS lookups. Each fact comes from the
+matching tool, passing named checks, and a normalized domain. The registrar's
+order ID is used as evidence and omitted from the memory. The DNS fact records
+publication at the verification time. Mail delivery, exact record contents,
+and continuing DNS health are outside that check.
+
+Write-back uses the objective creator as the memory owner and the objective's
+workspace as the scope. Workspace memory is visible to authorized workspace
+readers. The existing `remember()` permission and ingestion gates decide
+whether each candidate is stored. Write-back uses the observed-memory option
+because ingestion-time reconsolidation compares memories across workspaces
+for the same owner. Attribution includes the objective and step
+IDs in the source, the step's completion time, and tool-observed provenance.
+The rendered facts include the domain and a fixed sentence. Goals, notes,
+agent prose, transcripts, provider IDs, DNS record values, and user details
+are excluded. Supported outputs with secret-shaped values or credential fields
+are rejected before ingestion. Activity events contain outcome codes and step
+keys.
+
+The worker records each attempt before it starts. A PostgreSQL transaction
+lock serializes processing for the objective creator and workspace. Each
+candidate is submitted to `remember()` with a stable key derived from its
+objective and step IDs. Canonical ingestion scopes the key to the memory
+owner and placement, checks current write permission, and stores the decision
+under a unique key. Repeat delivery returns the recorded decision, including
+rejections, even after newer memories push the fact out of the gate's
+comparison window. A receipt survives deletion of its memory and prevents a
+replay from recreating the deleted row.
+
+Memory rows, ingestion decisions, and objective outcome events commit in one
+transaction. A worker exit, database disconnect, or failed write before commit
+rolls back the whole attempt's writes and releases the lock. If commit succeeds
+before the worker receives acknowledgment, the next worker sees the committed
+outcome and skips the finished write-back. Different objectives
+with similar facts still pass through the gate's recent comparison window.
+Permission denials and gate rejections settle their candidates.
+
+Write-back failures leave the objective completed. The worker records a
+sanitized failure and retries on a later tick, at least one minute after the
+previous attempt. The budget is three total attempts, including interrupted
+attempts. Candidates still unsettled after the budget is exhausted are marked
+rejected in the activity feed. Historical completions are outside the queue.
+Deployment health, implementation patterns, fixes, and recovery procedures
+need dedicated structured verification before they qualify.
+
 ## Next slices
 
 1. One real adapter per kind (DNS and registrar first), sandbox-tested.
-2. Memory write-back of completed resources and recovery procedures through `remember()`.
-3. Validated LLM planning against the tool allowlist.
-4. Browser-session tools on Agent Computers for providers without an API.
+2. Validated LLM planning against the tool allowlist.
+3. Browser-session tools on Agent Computers for providers without an API.

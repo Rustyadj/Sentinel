@@ -14,16 +14,17 @@ export class WorkspaceAccessError extends Error {
 export async function userHasWorkspacePermission(
   userId: string,
   workspaceId: string,
-  permissionKey: string
+  permissionKey: string,
+  client: Pick<typeof db, "workspace" | "roleAssignment"> = db,
 ) {
-  const workspace = await db.workspace.findUnique({
+  const workspace = await client.workspace.findUnique({
     where: { id: workspaceId },
     select: { ownerId: true },
   });
   if (!workspace) return false;
   if (workspace.ownerId === userId) return true;
 
-  const assignment = await db.roleAssignment.findFirst({
+  const assignment = await client.roleAssignment.findFirst({
     where: {
       workspaceId,
       OR: [
@@ -60,20 +61,25 @@ export async function requireWorkspacePermission(workspaceId: string, permission
  * session. For callers acting on a user's behalf outside an HTTP request (bot
  * runs, workers). Same rules as requireProjectPermission, which delegates here.
  */
-export async function userHasProjectPermission(userId: string, projectId: string, permissionKey: string) {
-  const project = await db.project.findUnique({
+export async function userHasProjectPermission(
+  userId: string,
+  projectId: string,
+  permissionKey: string,
+  client: Pick<typeof db, "project" | "projectMember" | "workspace" | "roleAssignment"> = db,
+) {
+  const project = await client.project.findUnique({
     where: { id: projectId },
     select: { id: true, userId: true, workspaceId: true },
   });
   if (!project) return { allowed: false as const, project: null };
   if (project.userId === userId) return { allowed: true as const, project };
   // Someone added to the project holds that project's role and nothing wider.
-  const membership = await db.projectMember.findUnique({
+  const membership = await client.projectMember.findUnique({
     where: { projectId_userId: { projectId, userId } },
     select: { role: true },
   });
   if (membership && projectRoleAllows(membership.role, permissionKey)) return { allowed: true as const, project };
-  const allowed = Boolean(project.workspaceId) && (await userHasWorkspacePermission(userId, project.workspaceId!, permissionKey));
+  const allowed = Boolean(project.workspaceId) && (await userHasWorkspacePermission(userId, project.workspaceId!, permissionKey, client));
   return { allowed, project };
 }
 
