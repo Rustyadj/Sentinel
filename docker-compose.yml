@@ -103,6 +103,7 @@ services:
     ports:
       - "127.0.0.1:3000:3000"
     environment:
+      SENTINEL_OBJECTIVES: ${SENTINEL_OBJECTIVES:-off}
       NODE_ENV: production
       DATABASE_URL: postgresql://hermes:${POSTGRES_PASSWORD:-hermes}@postgres:5432/hermesos
       REDIS_URL: redis://${REDIS_PASSWORD:+:${REDIS_PASSWORD}@}redis:6379
@@ -281,6 +282,8 @@ services:
     command: node_modules/.bin/tsx src/workers/orchestration-worker.ts
     restart: unless-stopped
     environment:
+      SENTINEL_OBJECTIVES: ${SENTINEL_OBJECTIVES:-off}
+      SENTINEL_OBJECTIVES_TICK_MS: ${SENTINEL_OBJECTIVES_TICK_MS:-10000}
       DATABASE_URL: postgresql://hermes:${POSTGRES_PASSWORD:-hermes}@postgres:5432/hermesos
       MOBILEOPS_MCP_URL: ${MOBILEOPS_MCP_URL:-}
       MOBILEOPS_MCP_TOKEN: ${MOBILEOPS_MCP_TOKEN:-}

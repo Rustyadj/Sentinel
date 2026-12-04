@@ -36,41 +36,48 @@ interface EntitySyncParams {
 }
 
 export async function syncEntityToGraph(params: EntitySyncParams): Promise<string> {
-  const existing = await db.knowledgeObject.findFirst({
-    where: { sourceType: params.sourceType, sourceId: params.sourceId },
-    select: { id: true },
-  });
+  return db.$transaction(async (tx) => {
+    // Global nodes have no userId, so the compound unique index permits
+    // multiple rows. Serialize lookup and creation for the canonical source.
+    const source = JSON.stringify(["graph-entity", params.sourceType, params.sourceId]);
+    await tx.$executeRaw`SELECT pg_advisory_xact_lock(hashtextextended(${source}, 0))`;
 
-  if (existing) {
-    const updated = await db.knowledgeObject.update({
-      where: { id: existing.id },
+    const existing = await tx.knowledgeObject.findFirst({
+      where: { sourceType: params.sourceType, sourceId: params.sourceId },
+      select: { id: true },
+    });
+
+    if (existing) {
+      const updated = await tx.knowledgeObject.update({
+        where: { id: existing.id },
+        data: {
+          title: params.title,
+          summary: params.summary ?? null,
+          scope: params.scope,
+          workspaceId: params.workspaceId ?? null,
+          projectId: params.projectId ?? null,
+          metadata: toJson(params.metadata ?? {}),
+        },
+      });
+      return updated.id;
+    }
+
+    const created = await tx.knowledgeObject.create({
       data: {
+        type: params.type,
         title: params.title,
         summary: params.summary ?? null,
+        sourceType: params.sourceType,
+        sourceId: params.sourceId,
         scope: params.scope,
         workspaceId: params.workspaceId ?? null,
         projectId: params.projectId ?? null,
+        userId: params.ownerUserId ?? null,
         metadata: toJson(params.metadata ?? {}),
       },
     });
-    return updated.id;
-  }
-
-  const created = await db.knowledgeObject.create({
-    data: {
-      type: params.type,
-      title: params.title,
-      summary: params.summary ?? null,
-      sourceType: params.sourceType,
-      sourceId: params.sourceId,
-      scope: params.scope,
-      workspaceId: params.workspaceId ?? null,
-      projectId: params.projectId ?? null,
-      userId: params.ownerUserId ?? null,
-      metadata: toJson(params.metadata ?? {}),
-    },
-  });
-  return created.id;
+    return created.id;
+  }, { isolationLevel: "ReadCommitted" });
 }
 
 /** Delete-cascades to any edges this entity's node participated in (KnowledgeEdge is onDelete: Cascade). */
