@@ -278,7 +278,7 @@ describe("verified objective memory through the worker and ingestion pipeline", 
           const result = await callback(tx);
           if (isWrite) {
             process.send("before-commit");
-            await new Promise(() => {});
+            await new Promise((resolve) => process.once("message", resolve));
           }
           return result;
         }, options);
@@ -296,8 +296,10 @@ describe("verified objective memory through the worker and ingestion pipeline", 
       ])).toBe("before-commit");
       expect((await events(objective.id)).filter(({ type }) => type === "memory.attempt")).toHaveLength(1);
       expect(await memories(objective.id)).toHaveLength(0);
+      expect(child.kill("SIGKILL")).toBe(true);
+      expect(await exited).toEqual([null, "SIGKILL"]);
     } finally {
-      child.kill("SIGKILL");
+      if (child.exitCode === null && child.signalCode === null && !child.killed) child.kill("SIGKILL");
       await exited;
     }
 
