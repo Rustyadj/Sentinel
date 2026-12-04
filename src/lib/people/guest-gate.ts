@@ -7,7 +7,7 @@
 //
 // Deliberately free of imports so the proxy can load it anywhere.
 
-const GUEST_PAGES = ["/projects", "/chat", "/roundtable", "/auth"];
+const GUEST_PAGES = ["/projects", "/chat", "/roundtable", "/auth", "/organizations"];
 
 /** [path prefix, methods]. "*" allows every method; the route's own checks decide the rest. */
 const GUEST_API: Array<[string, readonly string[] | "*"]> = [
@@ -16,6 +16,8 @@ const GUEST_API: Array<[string, readonly string[] | "*"]> = [
   ["/api/invitations/accept", ["POST"]],
   ["/api/people", ["GET"]],
   ["/api/collaboration", "*"],
+  // Independent organizations admit people by their own invitations; every route checks membership.
+  ["/api/organizations", "*"],
   ["/api/tasks", "*"],
   ["/api/documents", "*"],
   ["/api/graph/scoped", ["GET"]],

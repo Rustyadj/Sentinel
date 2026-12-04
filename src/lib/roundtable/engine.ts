@@ -29,7 +29,7 @@ const FLUSH_MS = 700;
 /** A discussion with no turn activity for this long was cut off (a restart, a crashed runner). */
 export const STALLED_AFTER_MS = 8 * 60_000;
 
-interface Seat {
+export interface Seat {
   agentId: string;
   name: string;
   runtime: RuntimeView;
@@ -93,12 +93,13 @@ async function transcriptOf(discussionId: string, names: Map<string, string>): P
   }));
 }
 
-class Speaker {
+/** One agent's conversation across a discussion. Also used by the board (src/lib/board/runner.ts). */
+export class Speaker {
   private sessionId: string | null = null;
   private workingDirectory: string | undefined;
   private prepared = false;
 
-  constructor(private seat: Seat, private discussionId: string, private userId: string) {}
+  constructor(private seat: Seat, private discussionId: string, private userId: string, private timeoutMs: number = TURN_TIMEOUT_MS) {}
 
   /**
    * Claude Code and Codex can write. They are asked only to talk, but a
@@ -136,12 +137,12 @@ class Speaker {
 
     if (!(await live())) throw new Error("Discussion stopped");
     let text = "";
-    const deadline = Date.now() + TURN_TIMEOUT_MS;
+    const deadline = Date.now() + this.timeoutMs;
     const stream = adapter.send({ sessionId: this.sessionId, prompt, userId: this.userId })[Symbol.asyncIterator]();
     try {
       for (;;) {
         const remaining = deadline - Date.now();
-        if (remaining <= 0) throw new Error(`${this.seat.name} did not finish within ${TURN_TIMEOUT_MS / 60_000} minutes`);
+        if (remaining <= 0) throw new Error(`${this.seat.name} did not finish within ${Math.round(this.timeoutMs / 60_000)} minutes`);
         let timer: ReturnType<typeof setTimeout> | undefined;
         const nextPromise = stream.next();
         let next;
@@ -151,7 +152,7 @@ class Speaker {
             new Promise<"check">((resolve) => { timer = setTimeout(() => resolve("check"), Math.min(250, remaining)); }),
           ]).finally(() => clearTimeout(timer));
           if (!(await live())) throw new Error("Discussion stopped");
-          if (Date.now() >= deadline) throw new Error(`${this.seat.name} did not finish within ${TURN_TIMEOUT_MS / 60_000} minutes`);
+          if (Date.now() >= deadline) throw new Error(`${this.seat.name} did not finish within ${Math.round(this.timeoutMs / 60_000)} minutes`);
           if (next !== "check") break;
         }
         if (next.done) break;
