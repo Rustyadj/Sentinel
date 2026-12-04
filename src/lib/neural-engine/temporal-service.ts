@@ -215,3 +215,53 @@ export async function listKnowledgeEdgesAsOf(timestamp: Date, nodeIds: string[])
     take: 1000,
   });
 }
+
+/**
+ * "over a window" API for the whole graph — every row whose validity window
+ * overlaps [from, to], superseded rows included. This is the history the
+ * Graph timeline replays client-side, so one fetch covers every point the
+ * scrubber can reach. Access control mirrors listKnowledgeObjectsAsOf.
+ */
+export async function listKnowledgeObjectsInWindow(
+  from: Date,
+  to: Date,
+  access: { userId: string; readableProjectIds: string[] },
+  filter: { projectId?: string; workspaceId?: string } = {},
+  limit = 600,
+) {
+  return db.knowledgeObject.findMany({
+    where: {
+      validFrom: { lte: to },
+      AND: [
+        { OR: [{ validTo: null }, { validTo: { gt: from } }] },
+        {
+          OR: [
+            { userId: access.userId },
+            ...(access.readableProjectIds.length > 0
+              ? [{ projectId: { in: access.readableProjectIds } }]
+              : []),
+          ],
+        },
+        ...(filter.projectId ? [{ projectId: filter.projectId }] : []),
+      ],
+      ...(filter.workspaceId ? { workspaceId: filter.workspaceId } : {}),
+    },
+    orderBy: { validFrom: "desc" },
+    take: limit,
+  });
+}
+
+/** Edges whose validity window overlaps [from, to], restricted to a node set. */
+export async function listKnowledgeEdgesInWindow(from: Date, to: Date, nodeIds: string[]) {
+  if (nodeIds.length === 0) return [];
+  return db.knowledgeEdge.findMany({
+    where: {
+      validFrom: { lte: to },
+      OR: [{ validTo: null }, { validTo: { gt: from } }],
+      fromObjectId: { in: nodeIds },
+      toObjectId: { in: nodeIds },
+    },
+    orderBy: { validFrom: "desc" },
+    take: 3000,
+  });
+}
