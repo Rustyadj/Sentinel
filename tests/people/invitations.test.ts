@@ -222,6 +222,30 @@ describe("registering with an invitation", () => {
     expect(await db.user.count({ where: { email: mail("freeloader") } })).toBe(0);
   });
 
+  it("makes an independent organization's invitee a guest of that organization only, and a home invitee a team member", async () => {
+    resetMemoryRateLimits();
+    // Its own client address, so these two registrations leave the shared one's budget alone.
+    const post = (body: Record<string, unknown>) => register(new Request("http://sentinel.test/api/auth/register", {
+      method: "POST", body: JSON.stringify(body), headers: { "x-forwarded-for": `10.8.${tag.charCodeAt(2) % 250}.${tag.charCodeAt(3) % 250}` },
+    }));
+    const { createOrganization, getMemberRole } = await import("@/lib/people/organizations");
+    const org = await createOrganization({ name: `Independent ${tag}` }, owner);
+    const outside = mail("independent-invitee");
+    const { token } = await createInvitation({ scope: "organization", role: "member", organizationId: org.id }, owner.id);
+    expect((await post({ email: outside, password: "correct horse battery", inviteToken: token })).status).toBe(201);
+    const guest = await db.user.findUniqueOrThrow({ where: { email: outside } });
+    expect(guest.accessScope).toBe("guest");
+    expect(await getMemberRole(org.id, guest.id)).toBe("member");
+    // GET /api/workspaces enrolls members in the shared workspaces; a guest gets none.
+    const { listWorkspaces } = await import("@/lib/workspaces/objects");
+    expect(await listWorkspaces(guest.id)).toEqual([]);
+
+    const teammate = mail("home-invitee");
+    const home = await createInvitation({ scope: "organization", role: "member" }, owner.id);
+    expect((await post({ email: teammate, password: "correct horse battery", inviteToken: home.token })).status).toBe(201);
+    expect((await db.user.findUniqueOrThrow({ where: { email: teammate } })).accessScope).toBe("member");
+  });
+
   it("does not admit a different address than the invitation names", async () => {
     resetMemoryRateLimits();
     const { token } = await createInvitation({ scope: "organization", role: "member", email: mail("named") }, owner.id);
