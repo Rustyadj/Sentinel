@@ -269,11 +269,15 @@ describe("a proposal before the board", () => {
 
   it("lets the owner pause, ask for research, override and veto, and audits each", async () => {
     let release: () => void = () => undefined;
+    let held: () => void = () => undefined;
     const gate = new Promise<void>((resolve) => { release = resolve; });
-    fakes.pause = async (_agent, kind) => { if (kind === "research") await gate; };
+    // Resolves once a research turn is actually under way and held at the gate. Waiting on
+    // this, not on a status poll, keeps the test independent of how fast the runner is.
+    const researching = new Promise<void>((resolve) => { held = resolve; });
+    fakes.pause = async (_agent, kind) => { if (kind === "research") { held(); await gate; } };
     const draft = await newProposal(bob);
     await submitProposal(orgId, draft.id, bob.id);
-    await settle(draft.id, (s) => s === "research").catch(() => undefined);
+    await researching;
 
     await expectError(actOnProposal(orgId, draft.id, bob.id, { action: "pause" }), 403);
     await actOnProposal(orgId, draft.id, alice.id, { action: "pause" });
