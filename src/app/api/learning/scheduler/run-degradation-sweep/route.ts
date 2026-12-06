@@ -1,4 +1,5 @@
 import { NextRequest, NextResponse } from "next/server";
+import { bearerSecretMatches } from "@/lib/auth/bearer-secret";
 import { runRecordedDegradationSweep } from "@/lib/neural-engine/scheduler-service";
 
 /**
@@ -14,7 +15,7 @@ export async function POST(req: NextRequest) {
     );
   }
 
-  if (req.headers.get("authorization") !== `Bearer ${configuredSecret}`) {
+  if (!bearerSecretMatches(req.headers.get("authorization"), configuredSecret)) {
     return NextResponse.json({ error: "Unauthorized" }, { status: 401 });
   }
 

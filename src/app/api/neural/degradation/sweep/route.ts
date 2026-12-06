@@ -1,4 +1,5 @@
 import { NextRequest, NextResponse } from "next/server";
+import { bearerSecretMatches } from "@/lib/auth/bearer-secret";
 import { runRecordedDegradationSweep } from "@/lib/neural-engine/scheduler-service";
 
 /**
@@ -21,8 +22,8 @@ export async function POST(req: NextRequest) {
     );
   }
 
-  const provided = req.headers.get("authorization")?.replace(/^Bearer\s+/i, "");
-  if (provided !== configuredSecret) {
+  // This route has always also accepted the bare secret; kept for callers configured that way.
+  if (!bearerSecretMatches(req.headers.get("authorization"), configuredSecret, { allowBareSecret: true })) {
     return NextResponse.json({ error: "Unauthorized" }, { status: 401 });
   }
 
