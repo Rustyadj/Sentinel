@@ -12,6 +12,8 @@ export interface ScriptedEvent { type: string; data: Record<string, unknown> }
 export const script = {
   events: [] as ScriptedEvent[],
   startErrors: [] as Error[],
+  /** Errors thrown by upcoming send() calls, after their scripted events. */
+  sendErrors: [] as Error[],
   startCalls: [] as Array<Record<string, unknown>>,
   prompts: [] as string[],
   cancelled: 0,
@@ -24,7 +26,7 @@ export const script = {
 };
 
 export function resetScript() {
-  script.events = []; script.startErrors = []; script.startCalls = []; script.prompts = []; script.cancelled = 0; script.cancelFailures = 0; script.cancelThrows = false; script.ready = true; script.verified = true;
+  script.events = []; script.startErrors = []; script.sendErrors = []; script.startCalls = []; script.prompts = []; script.cancelled = 0; script.cancelFailures = 0; script.cancelThrows = false; script.ready = true; script.verified = true;
 }
 
 let sessionCounter = 0;
@@ -46,6 +48,8 @@ export const adapter = {
       sequence += 1;
       yield { type: event.type, sessionId: input.sessionId, sequence, timestamp: new Date().toISOString(), data: event.data };
     }
+    const error = script.sendErrors.shift();
+    if (error) throw error;
   },
   cancel: async () => {
     script.cancelled += 1;

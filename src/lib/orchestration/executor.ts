@@ -10,6 +10,7 @@ import { UnrecoverableError } from "bullmq";
 import { buildMemoryContext, withMemoryContext } from "@/lib/neural-engine/memory-context";
 import { loadBotExecution, type PendingInterruption } from "@/lib/bots/execution";
 import { redisAcquireLease, redisReleaseLease } from "@/lib/redis";
+import { isTerminalRunStatus, OwnershipHeldError, recoverInterruptedRun } from "./run-recovery";
 
 const json = (value: unknown) => value as Prisma.InputJsonValue;
 
@@ -43,7 +44,7 @@ export async function interruptSession(adapter: RuntimeAdapter, sessionId: strin
  * AgentSession id; it is deliberately not treated as proof that a remote
  * process was cancelled. */
 export async function executeOrchestrationRun(runId: string, workerId = orchestrationWorkerId()): Promise<void> {
-  if (!await acquireExecutionOwnership(runId, workerId)) throw new Error("Execution ownership is held by another worker or Redis is unavailable.");
+  if (!await acquireExecutionOwnership(runId, workerId)) throw new OwnershipHeldError("Execution ownership is held by another worker or Redis is unavailable.");
   let sessionId: string | null = null;
   let ownershipLost = false;
   // Set when the runtime could not be confirmed stopped: the lease is then held, not released.
@@ -55,8 +56,9 @@ export async function executeOrchestrationRun(runId: string, workerId = orchestr
     if (sessionId && adapterForLease) await adapterForLease.cancel(sessionId).catch(() => undefined);
   }); }, 30_000);
   try {
-  const run = await db.orchestrationRun.findUniqueOrThrow({ where: { id: runId } });
-  if (run.status === "cancelled") return;
+  let run = await db.orchestrationRun.findUniqueOrThrow({ where: { id: runId } });
+  // A redelivery of a run that already finished (succeeded, failed, cancelled) has nothing to do.
+  if (isTerminalRunStatus(run.status)) return;
   if (run.status === "cancelling") {
     // A session that was told to stop and never confirmed it is owned by the reconciler. Marking it cancelled here
     // would record a stop nobody saw.
@@ -64,8 +66,14 @@ export async function executeOrchestrationRun(runId: string, workerId = orchestr
     await db.orchestrationRun.update({ where: { id: run.id }, data: { status: "cancelled", completedAt: new Date() } });
     return;
   }
+  if (run.status === "running") {
+    // This worker holds the lease, so whoever claimed the run is gone (crash, OOM, killed at the end of a
+    // deploy's stop grace). Re-run it only if nothing reached the runtime; otherwise record the interruption.
+    if (await recoverInterruptedRun(run, workerId) === "failed") return;
+    run = await db.orchestrationRun.findUniqueOrThrow({ where: { id: runId } });
+  }
   const task = (run.request as { task?: string }).task;
-  if (!task || !run.resolvedAgentId) throw new Error("Orchestration run has no routable task.");
+  if (!task || !run.resolvedAgentId) throw new UnrecoverableError("Orchestration run has no routable task.");
   const related = await db.orchestrationRun.findMany({
     where: { status: { in: ["queued", "running", "cancelling"] }, OR: [{ id: run.id }, { parentRunId: run.id }, ...(run.parentRunId ? [{ id: run.parentRunId }, { parentRunId: run.parentRunId }] : [])] },
     select: { resolvedAgentId: true },
@@ -229,10 +237,11 @@ export async function executeOrchestrationRun(runId: string, workerId = orchestr
     const message = error instanceof Error ? error.message : "Runtime execution failed";
     await db.executionAttempt.update({ where: { id: attempt.id }, data: { status: "failed", error: message, completedAt: new Date(), latencyMs: Date.now() - started, validation: json({ passed: false, reason: message }), ...(botExec ? botExec.attemptFields() : {}) } });
     await db.orchestrationRun.update({ where: { id: run.id }, data: { status: "failed", error: message, completedAt: new Date() } });
-    // A bot task that failed after its session started is finished, not
-    // retryable: a retry would re-run tool calls that may already have had effect.
+    // A run that failed after its session started is finished, not retryable: a retry would
+    // re-run tool calls that may already have had effect (the priorSession guard would refuse it
+    // anyway). Unrecoverable, so the queue records the failure instead of scheduling a futile retry.
     if (botExec) { await botExec.recordFailure(message); return; }
-    throw error;
+    throw new UnrecoverableError(message);
   }
   if (ownershipLost) throw new Error("Execution ownership lease was lost; adapter cancellation was requested.");
   // A runtime can end a turn "normally" after a provider error, with the error
@@ -250,7 +259,7 @@ export async function executeOrchestrationRun(runId: string, workerId = orchestr
   if (!validation.passed) {
     // Empty output is a completed-but-failed bot task; do not hand it to a retry.
     if (botExec) return;
-    throw new Error(validation.reason);
+    throw new UnrecoverableError(validation.reason);
   }
   } finally {
     clearInterval(renewal);

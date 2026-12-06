@@ -281,6 +281,10 @@ services:
     build: *worker-build
     command: node_modules/.bin/tsx src/workers/orchestration-worker.ts
     restart: unless-stopped
+    # SIGTERM lets the worker finish its in-flight jobs (worker.close()); Docker's 10s default then
+    # SIGKILLed any run longer than that on every deploy. Runs still going at the deadline are
+    # recovered on redelivery (src/lib/orchestration/run-recovery.ts), never silently lost or re-run.
+    stop_grace_period: 120s
     environment:
       SENTINEL_OBJECTIVES: ${SENTINEL_OBJECTIVES:-off}
       SENTINEL_OBJECTIVES_TICK_MS: ${SENTINEL_OBJECTIVES_TICK_MS:-10000}

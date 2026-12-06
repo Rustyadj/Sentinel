@@ -1,7 +1,9 @@
 import { redisAcquireLease, redisReleaseLease, redisRenewLease } from "@/lib/redis";
 
 const TTL_SECONDS = 90;
-const keyFor = (runId: string) => `sentinel:orchestration:owner:${runId}`;
+/** The Redis key a run's execution lease lives under. Present means some worker owns (or holds) the run. */
+export const executionOwnershipKey = (runId: string) => `sentinel:orchestration:owner:${runId}`;
+const keyFor = executionOwnershipKey;
 
 export function orchestrationWorkerId() {
   return process.env.ORCHESTRATION_WORKER_ID ?? `${process.env.HOSTNAME ?? "worker"}:${process.pid}`;
