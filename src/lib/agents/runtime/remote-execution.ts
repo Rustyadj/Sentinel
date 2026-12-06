@@ -101,6 +101,15 @@ export function replyStreamKey(callId: string): string {
   return `${QUEUE_PREFIX}:runtime-call:${callId}`;
 }
 
+/**
+ * Worker options for the runtime-call queue. A CLI call is at-most-once: the app gives up on a
+ * worker that went silent (IDLE_TIMEOUT_MS) and tells the user, so a stalled call must fail rather
+ * than be handed to the next worker to run again. BullMQ's default (maxStalledCount: 1) re-runs a
+ * stalled job once — for a CLI turn that can edit files or run commands, a duplicate execution
+ * nobody is listening to. A CLI task runs up to ten minutes; the lock is renewed under it.
+ */
+export const RUNTIME_CALL_WORKER_OPTIONS = { lockDuration: 60_000, maxStalledCount: 0 } as const;
+
 /** Replies outlive the call long enough for a slow reader, and no longer. */
 export const REPLY_TTL_SECONDS = 15 * 60;
 /** The worker writes `alive` this often while a call runs, so a dead worker is noticed in seconds, not at the CLI's own timeout. */

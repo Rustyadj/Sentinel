@@ -1,4 +1,5 @@
-import { createHash, randomUUID, timingSafeEqual } from "node:crypto";
+import { createHash, randomUUID } from "node:crypto";
+import { bearerSecretMatches } from "@/lib/auth/bearer-secret";
 import { db } from "@/lib/db";
 import { routeRuntimeChat } from "@/lib/agents/runtime/chat-routing";
 import { getRuntimeAdapter, getRuntimeView } from "@/lib/agents/runtime/service";
@@ -16,10 +17,7 @@ const AGENT = "hermes-lisa";
  * are checked again on every turn. Native gateway authorization runs first too. */
 export async function POST(request: Request): Promise<Response> {
   const secret = process.env.HERMES_CHANNEL_SECRET;
-  const authorization = request.headers.get("authorization") ?? "";
-  const supplied = authorization.startsWith("Bearer ") ? authorization.slice(7) : "";
-  if (!secret || Buffer.byteLength(secret) !== Buffer.byteLength(supplied)
-    || !timingSafeEqual(Buffer.from(secret), Buffer.from(supplied))) {
+  if (!bearerSecretMatches(request.headers.get("authorization"), secret)) {
     return Response.json({ error: "Unauthorized" }, { status: 401 });
   }
   const body = await request.json().catch(() => null);

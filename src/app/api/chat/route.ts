@@ -1,4 +1,5 @@
 import Anthropic from "@anthropic-ai/sdk";
+import { bearerSecretMatches } from "@/lib/auth/bearer-secret";
 import OpenAI from "openai";
 import { AGENT_TEMPLATES } from "@/lib/constants";
 import { db } from "@/lib/db";
@@ -151,7 +152,7 @@ function sseError(message: string, status = 400): Response {
 async function resolveVoiceWorkerTurn(request: NextRequest, roomId: string | undefined) {
   const workerSecret = process.env.VOICE_WORKER_SECRET;
   if (!workerSecret || !roomId) return null;
-  if (request.headers.get("authorization") !== `Bearer ${workerSecret}`) return null;
+  if (!bearerSecretMatches(request.headers.get("authorization"), workerSecret)) return null;
   const room = await db.chatRoom.findUnique({
     where: { id: roomId },
     select: { userId: true, agentIds: true },
